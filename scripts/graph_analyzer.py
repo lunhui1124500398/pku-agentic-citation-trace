@@ -1,23 +1,58 @@
 """Direction-aware BFS, local structural signals and explainable paths."""
+import sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 from collections import defaultdict, deque
+from graph_loader import DOI, doi
 from entity_resolver import tokens, jaccard, authors, fingerprint
 
-def seed_ids(graph,case,config):
-    q=config.get("seeds") or config.get("seed_ids") or case.get("seeds") or case.get("seed_papers") or case.get("seed_paper") or case.get("seed") or case.get("seed_ids") or case.get("seed_dois") or case.get("seed_doi")
-    if not q:
-        for key in ("input","inputs","parameters","research_question","task"):
-            if isinstance(case.get(key),dict):
-                found=seed_ids(graph,case[key],{})
-                if found[0]:return found
+def seed_ids(graph,case,config,task=""):
+    keys=("seed","seeds","seed_paper","seed_papers","seed_work","seed_identity","seed_ids","seed_dois","seed_doi","target_paper")
+    def find(obj):
+        if isinstance(obj,dict):
+            for key in keys:
+                if obj.get(key):return obj[key]
+            for key,val in obj.items():
+                if key not in ("output_contract","sources","records","papers","reference_graph"):
+                    found=find(val)
+                    if found:return found
+        elif isinstance(obj,list):
+            values=[find(x) for x in obj];values=[v for v in values if v]
+            if values:return [x for v in values for x in (v if isinstance(v,list) else [v])]
+        return None
+    q=config.get("seeds") or config.get("seed_ids") or find(case)
+    if not q and task:
+        import re
+        seed_lines=[line for line in task.splitlines() if re.search(r"\b(?:seed|target paper|starting paper|anchor paper)\b|\u79cd\u5b50|\u76ee\u6807\u8bba\u6587",line,re.I)]
+        mentioned={doi(m.group()) for m in DOI.finditer("\n".join(seed_lines))}
+        q=sorted(mentioned or {doi(m.group()) for m in DOI.finditer(task)})
+        if not q:
+            flat=" "+fingerprint(task)+" "
+            q=sorted({title for n in graph["nodes"].values() for title in [n.get("title"),*[v["title"] for v in n["versions"]]] if title and len(fingerprint(title).split())>=4 and " "+fingerprint(title)+" " in flat})
     if not isinstance(q,list):q=[q] if q else []
     seeds=[]; unresolved=[]
     for v in q:
-        vals=list(v.values()) if isinstance(v,dict) else [v]
-        vals=[str(x).strip().lower() for x in vals if isinstance(x,(str,int))]
+        def fields(o):
+            if not isinstance(o,dict):return [str(o).strip().lower()], []
+            ids=[];titles=[]
+            for k,x in o.items():
+                if k.lower() in ("doi","id","paperid","canonical_work_id","pmid","pmcid","arxiv","openalex","work_id") and isinstance(x,(str,int)):ids.append(str(x).strip().lower())
+                elif k=="title" and isinstance(x,str):titles.append(x)
+                elif isinstance(x,dict):
+                    sub,ts=fields(x);ids+=sub;titles+=ts
+            return ids,titles
+        vals,titles=fields(v)
         hits=[]
         for k,n in graph["nodes"].items():
             keys=[k,n.get("doi") or "",*n["aliases"]]
-            if any(x in [s.lower() for s in keys] or ("https://doi.org/"+(n.get("doi") or ""))==x or (n.get("title") and fingerprint(x)==fingerprint(n["title"])) for x in vals):hits.append(k)
+            if any((doi(x) and doi(x) in n["aliases"]) or x in [s.lower() for s in keys] for x in vals):hits.append(k)
+        # A stable ID takes precedence over a homonymous title; only fall back
+        # to title when no explicit identifier resolved.
+        if not hits:
+            terms=titles if isinstance(v,dict) else vals
+            hits=[k for k,n in graph["nodes"].items() if any(fingerprint(x)==fingerprint(title) for x in terms for title in [n.get("title"),*[v["title"] for v in n["versions"]]] if title)]
         if len(hits)==1:
             if hits[0] not in seeds:seeds.append(hits[0])
         else:unresolved.append({"requested":v,"matches":hits,"reason":"ambiguous" if hits else "not found"})
@@ -47,7 +82,7 @@ def analyze(graph,seeds,c):
     terms=tokens(c.get("focus_terms","") if isinstance(c.get("focus_terms",""),str) else " ".join(c["focus_terms"]))
     def text(n):return tokens((n.get("title") or "")+" "+(n.get("abstract") or ""))
     def sim(k,s):return jaccard(text(nodes[k]),terms or text(nodes[s]))
-    traces=[]; depth={}; direct=set(); roles=defaultdict(set)
+    traces=[]; depth={}; direct=set(); roles=defaultdict(set); directions=defaultdict(set)
     for s in seeds:
         direct|=out[s]|inc[s]
         for direction,adjset in (("backward",out),("forward",inc)):
@@ -60,6 +95,7 @@ def analyze(graph,seeds,c):
                 layers.append({"hop":hop,"seen":len(all_new),"accepted":accepted,"pruned":[k for k in ordered if k not in accepted],"accepted_ratio":len(accepted)/len(all_new) if all_new else 0})
                 for k in accepted:
                     depth[k]=min(depth.get(k,999),hop)
+                    directions[k].add(direction)
                     if direction=="backward":roles[k].add("Foundational" if hop>1 or len(inc[k])>=2 else "Reference")
                     else:roles[k].add("Direct extension candidate" if hop==1 else "Frontier candidate")
                 if not all_new:reason="local_graph_boundary";break
@@ -107,7 +143,7 @@ def analyze(graph,seeds,c):
         seedyears=[nodes[s]["year"] for s in seeds if nodes[s]["year"]]
         if k in direct and any(k in inc[s] for s in seeds) and n["year"] and seedyears and n["year"]>=min(seedyears):roles[k].add("Recent frontier candidate")
         if not roles[k]:roles[k].add("Related candidate")
-        candidates.append({**n,"score":round(score,5),"signals":signals,"roles":sorted(roles[k]),"hop":depth.get(k),"path":paths.get(k),"direct_citation":k in direct,"import_records":imported[k],"import_status":import_status(imported[k]),"relevance_reason":"Local structural/metadata signals; scientific relevance requires review","selection":"review","warnings":n["warnings"]})
+        candidates.append({**n,"score":round(score,5),"signals":signals,"roles":sorted(roles[k]),"hop":depth.get(k),"path":paths.get(k),"direction":"both" if len(directions[k])==2 else next(iter(directions[k]),"parallel"),"direct_citation":k in direct,"import_records":imported[k],"import_status":import_status(imported[k]),"relevance_reason":"Local structural/metadata signals; scientific relevance requires review","selection":"review","warnings":n["warnings"]})
     candidates.sort(key=lambda x:(bool(x["warnings"]),-x["score"],x["id"]))
-    for i,n in enumerate(candidates,1):n["rank"]=i
-    return {"seeds":[nodes[s] for s in seeds],"candidates":candidates,"traces":traces,"paths":list(paths.values()),"roles":{k:sorted(v) for k,v in roles.items()},"network_summary":{"nodes":len(nodes),"directed_edges":sum(e["relation"]=="cites" for e in graph["edges"]),"ambiguous_edges":sum(e["relation"]!="cites" for e in graph["edges"]),"seed_count":len(seeds),"candidate_count":len(candidates),"coverage":"local retained graph only; absence is not proof of no citations"}}
+    for i,n in enumerate(candidates,1):n["rank"]=i;n["short_id"]=f"C{i}"
+    return {"seeds":[{**nodes[s],"short_id":f"S{i}"} for i,s in enumerate(seeds,1)],"ambiguous_connections":[e for e in graph["edges"] if e["relation"]!="cites"],"candidates":candidates,"traces":traces,"paths":list(paths.values()),"roles":{k:sorted(v) for k,v in roles.items()},"network_summary":{"nodes":len(nodes),"directed_edges":sum(e["relation"]=="cites" for e in graph["edges"]),"ambiguous_edges":sum(e["relation"]!="cites" for e in graph["edges"]),"seed_count":len(seeds),"candidate_count":len(candidates),"coverage":"local retained graph only; absence is not proof of no citations"}}

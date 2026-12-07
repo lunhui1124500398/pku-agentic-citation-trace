@@ -1,4 +1,9 @@
 """Case I/O, contract adaptation and a dependency-free JSON Schema subset."""
+import sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 import json, os, re, tempfile
 from pathlib import Path
 
@@ -37,7 +42,7 @@ def contract(case):
     else:
         fields = c
     if isinstance(fields, list):
-        return {"type":"object", "properties": {
+        return {"type":"object", "required":[str(x if isinstance(x,str) else x.get("name",x.get("field",""))) for x in fields if isinstance(x,(str,dict))], "properties": {
             str(x if isinstance(x,str) else x.get("name", x.get("field",""))):
             ({} if isinstance(x,str) else x.get("schema", {k:v for k,v in x.items() if k in ("type","items","properties","description","required")}))
             for x in fields if isinstance(x,(str,dict))}}
@@ -95,6 +100,37 @@ def validate(value, schema, path="$", root=None):
         if value<schema.get("minimum",float("-inf")) or value>schema.get("maximum",float("inf")): errors.append(path+": numeric bounds")
     return errors
 
+ALIASES=(
+ ("seeds","seed_papers","seed_works","seed_records","seed_paper","seed_work","seed_identity","seed"),
+ ("candidates","candidate_papers","discovered_papers","related_papers","recommended_papers","ranked_candidates","literature"),
+ ("edges","citation_edges","citation_links","reference_edges","graph_edges"),
+ ("paths","evidence_paths","citation_paths","provenance_paths"),
+ ("identity_clusters","clusters","dedup_clusters","merged_works","version_clusters"),
+ ("roles","network_roles","node_roles"),
+ ("network_summary","graph_summary"),
+ ("local_import_state","incremental_state","import_state","import_summary"),
+ ("change_records","changes","delta_records"),
+ ("sources","evidence_sources","provenance"),
+ ("uncertainty","limitations","warnings","gaps"),
+)
+def alias_lookup(value):
+    lookup={norm(k):v for k,v in value.items()}
+    for group in ALIASES:
+        found=next((lookup[norm(k)] for k in group if norm(k) in lookup),None)
+        if found is not None:
+            for k in group:lookup.setdefault(norm(k),found)
+    return lookup
+def status_value(value,schema):
+    groups=(("success","complete","completed","ok","done"),("partial","incomplete","partial_success"))
+    for group in groups:
+        if value in group:
+            allowed=schema.get("enum")
+            if allowed is None and "const" in schema:allowed=[schema["const"]]
+            if allowed is None:return group[0]
+            if value in allowed:return value
+            return next((x for x in allowed if x in group),value)
+    return value
+
 def project(value, schema, root=None):
     root = schema if root is None else root
     if "$ref" in schema:
@@ -104,21 +140,27 @@ def project(value, schema, root=None):
             return project(value,target,root)
         except (KeyError,TypeError): return value
     t=schema.get("type")
-    if value is None:
-        if isinstance(t,list) and "null" in t: return None
-        if t=="array": return []
-        if t=="object" or "properties" in schema: value={}
-        elif t=="string": return "unknown / not established by available sources"
-        else: return None
+    if isinstance(value,str) and schema.get("enum") and all(isinstance(x,str) and x in ("success","complete","completed","ok","done","partial","incomplete","partial_success") for x in schema["enum"]):
+        value=status_value(value,schema)
+    if value is None:return None
     if t=="object" or "properties" in schema:
+        if isinstance(value,list) and len(value)==1 and isinstance(value[0],dict):value=value[0]
         if not isinstance(value,dict): value={}
-        lookup={norm(k):v for k,v in value.items()}
+        lookup=alias_lookup(value)
         # Common nested contract aliases; all values originate in this record.
         for target,source in {"work_id":"canonical_work_id","canonical_id":"canonical_work_id","paper_id":"id","publication_year":"year","author_list":"authors","citation_path":"path","relevance_score":"score","ranking":"rank","reason":"relevance_reason","citation_source":"source","citing_id":"source","cited_id":"target","citing_work_id":"source","cited_work_id":"target","source_file":"file","anchor":"locator","source_locator":"locator"}.items():
             if source in value:lookup.setdefault(norm(target),value[source])
-        out={k:project(value.get(k,lookup.get(norm(k))),s,root) for k,s in schema.get("properties",{}).items()}
+        out={}
+        for k,sub in schema.get("properties",{}).items():
+            v=value.get(k,lookup.get(norm(k)))
+            if v is None:
+                if k not in value and norm(k) not in lookup:continue
+                types=sub.get("type")
+                if k not in schema.get("required",[]) and types and types!="null" and not (isinstance(types,list) and "null" in types):continue
+            if norm(k)=="status" and isinstance(v,str):v=status_value(v,sub)
+            out[k]=project(v,sub,root)
         if schema.get("additionalProperties",True) is not False:
-            out={**value,**out}
+            out={**{k:v for k,v in value.items() if k not in schema.get("properties",{})},**out}
         return out
     if t=="array":
         if not isinstance(value,list): value=[value]
@@ -129,11 +171,16 @@ def project(value, schema, root=None):
 def adapt(result, case, aliases=None):
     schema=contract(case)
     props=schema.get("properties",{})
-    lookup={norm(k):v for k,v in {**(aliases or {}),**result}.items()}
+    lookup=alias_lookup({**(aliases or {}),**result})
     out=dict(result) if schema.get("additionalProperties") is not False else {}
     missing=[]
-    for k in set(props)|set(schema.get("required",[])):
+    for k in sorted(set(props)|set(schema.get("required",[]))):
+        if k not in result and norm(k) not in lookup:
+            if k in schema.get("required",[]):missing.append(k)
+            continue
         v=result.get(k,lookup.get(norm(k)))
-        if v is None: missing.append(k)
+        if v is None and k not in schema.get("required",[]) and props.get(k,{}).get("type") not in (None,"null") and not (isinstance(props.get(k,{}).get("type"),list) and "null" in props[k]["type"]):
+            out.pop(k,None);continue
+        if norm(k)=="status" and isinstance(v,str):v=status_value(v,props.get(k,{}))
         out[k]=project(v,props.get(k,{}),schema)
     return out, missing

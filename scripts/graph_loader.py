@@ -1,4 +1,9 @@
 """Offline evidence extraction. All raw identifiers and edges descend from input anchors."""
+import sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 import csv, hashlib, json, re, shutil, subprocess, time
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -27,7 +32,7 @@ def metadata(d):
     title=one(get(d,"title","display_name","articleTitle","article_title","article-title","name"))
     a=get(d,"author","authors","authorList","authorString","authorships")
     if isinstance(a,dict): a=a.get("author",[])
-    if isinstance(a,str): a=re.split(r";|,\s*(?=[A-Z])",a)
+    if isinstance(a,str): a=[re.sub(r"^(.+?)\s+([A-Z][A-Z. -]*)$",r"\2 \1",x.strip()) for x in re.split(r";|,\s*(?=[A-Z])",a)]
     authors=[]; institutions=[]
     if isinstance(a,list):
         for x in a:
@@ -49,7 +54,9 @@ def metadata(d):
     ident={}
     for key, aliases in {"pmid":("pmid","PMID"),"pmcid":("pmcid","PMCID"),"arxiv":("arxiv","arxiv_id","arXiv","ArXiv"),"openalex":("openalex","openalex_id")}.items():
         val=get(d,*aliases) or get(ext,*aliases) or get(ids,*aliases)
-        if val: ident[key]=str(val).lower().split("/")[-1]
+        if val:
+            ident[key]=str(val).lower().split("/")[-1]
+            if key=="arxiv":ident[key]=re.sub(r"(?:arxiv:|v\d+$)","",ident[key])
     raw=one(get(d,"id","paperId","work_id","node_id","UID","identifier"))
     if raw and str(d.get("source","")).upper()=="MED": ident["pmid"]=raw.lower()
     if raw and str(d.get("source","")).upper()=="PMC": ident["pmcid"]=raw.lower()
@@ -67,7 +74,7 @@ def metadata(d):
 class Loader:
     def __init__(self, root, deadline=None):
         self.root=Path(root); self.deadline=deadline or time.monotonic()+700
-        self.nodes={}; self.edges=[]; self.issues=[]; self.files=[]; self.imports=[]; self.alias={}; self.pending=[]; self.requests=[]
+        self.nodes={}; self.edges=[]; self.issues=[]; self.files=[]; self.imports=[]; self.alias={}; self.pending=[]; self.requests=[]; self.advisory_notes=[]; self.pdf_digest=[]
     def anchor(self,file,loc,excerpt=None):
         a={"file":file,"locator":loc}
         if excerpt: a["excerpt"]=excerpt[:400]
@@ -94,7 +101,10 @@ class Loader:
         if context:e["context"]=context
         self.edges.append(e)
     def endpoint(self,x,a):
-        if isinstance(x,dict): return self.node(x,a)
+        if isinstance(x,dict):
+            for key in ("citedPaper","citingPaper","citing","citing_id","paper","work"):
+                if isinstance(x.get(key),(dict,str,int)):return self.endpoint(x[key],a)
+            return self.node(x,a)
         if isinstance(x,(str,int)):
             key=str(x).lower()
             found=self.alias.get(key) or self.alias.get(doi(key))
@@ -124,21 +134,44 @@ class Loader:
             self.pending.append((t if reverse else s,s if reverse else t,a,"cites" if (directed or reverse) and d.get("directed") is not False else "undirected_or_ambiguous"))
         m=metadata(d)
         n=None
-        if m["doi"] or (m["title"] and ("name" not in d or any(k in d for k in ("title","year","authors","id","doi","DOI","display_name")))) or m["identifiers"] or (m["raw_id"] and any(k in d for k in ("references","cited_by","citations","referenced_works","authors","year","import_status","imported","already_imported","in_library","local_status","is_imported","import_state","library_status"))):
+        if m["doi"] or (m["title"] and ("name" not in d or any(k in d for k in ("title","year","authors","id","doi","DOI","display_name")))) or m["identifiers"] or (m["raw_id"] and any(k in d for k in ("reference","references","cited_by","citedBy","citations","citing_works","citing_papers","incoming_citations","incoming","outgoing","referenceList","citationList","referenced_works","authors","year","import_status","imported","already_imported","in_library","local_status","is_imported","import_state","library_status"))):
             n=self.node(d,a)
         owner=n or owner
         # Explicit owner identifiers on response wrappers, not filename inference.
         if not owner:
             request=d.get("request")
-            if isinstance(request,dict) and any(k in d for k in ("referenceList","citationList","references","cited_by","citing_works")):
+            if isinstance(request,dict):self.requests.append({"source":self.anchor(file,pointer(p,"request")),"observed_request":request})
+            if isinstance(request,dict) and any(k in d for k in ("referenceList","citationList","references","cited_by","citing_works","citations")):
                 rm=metadata(request)
                 if rm["doi"] or rm["identifiers"] or rm["raw_id"]:
                     owner=self.node(request,self.anchor(file,pointer(p,"request")))
             q=get(d,"seed_doi","seed_id","work_doi","paper_id","article_id","query_doi","seed","paper","work","reference_of","cited_by_of","target_doi","target_id")
             if q and not owner: owner=self.endpoint(q,self.anchor(file,pointer(p,next(k for k in ("seed_doi","seed_id","work_doi","paper_id","article_id","query_doi","seed","paper","work","reference_of","cited_by_of","target_doi","target_id") if d.get(k)==q))))
         outgoing={"reference","references","referenced_works","referenceList","reference_list","outgoing","cited_works","outgoing_references","reference_ids","references_dois"}
-        incoming={"cited_by","citedBy","citedby","citing_works","citationList","citing_papers","incoming","cited_by_results","cited_by_ids","citing_articles"}
+        incoming={"cited_by","citedBy","citedby","citing_works","citationList","citing_papers","incoming","cited_by_results","cited_by_ids","citing_articles","incoming_citations"}
         ambiguous={"citations","related","related_works","related_papers"}
+        def orientation(label):
+            label=label.lower().replace("-","_")
+            for part in reversed(label.split("/")):
+                if re.search(r"cited_?by|citing|incoming|(?:^|_)citations(?:_map)?(?:$|[_.])|(?:^|_)citation(?:list|_list|_results|_response)(?:$|[_.])",part):return "incoming"
+                if re.search(r"reference_graph|references_by_id|outgoing|cites_map|(?:^|_)references?(?:$|[_.])",part):return "outgoing"
+            return ""
+        def citation_direction(v):
+            items=v if isinstance(v,list) else next((v[k] for k in ("citations","citation","items","results","data") if isinstance(v,dict) and isinstance(v.get(k),list)),[v])
+            return ("references" in d or "reference" in d or "referenced_works" in d
+                    or orientation(file+"/"+p)=="incoming"
+                    or any(isinstance(x,dict) and any(k in x for k in ("citingPaper","citing","citing_id")) for x in items))
+        if citation_direction(d.get("citations")):
+            incoming.add("citations");ambiguous.discard("citations")
+        # A bare ID -> endpoint-list map may occur at root or under a graph wrapper.
+        reserved=outgoing|incoming|ambiguous|{"nodes","edges","works","records","items","results","data"}
+        if d and not owner and (orientation(file+"/"+p) or re.search(r"(?:adjacency|citation_graph|reference_graph)",file+"/"+p,re.I)) and all(isinstance(v,list) for v in d.values()) and not set(d)&reserved and not set(d)&{"result","reference","citation"}:
+            direction=orientation(file+"/"+p)
+            for ident,items in d.items():
+                for i,item in enumerate(items):
+                    ev=self.anchor(file,pointer(pointer(p,ident),i))
+                    self.pending.append((item,ident,ev,"cites") if direction=="incoming" else (ident,item,ev,"cites" if direction=="outgoing" else "undirected_or_ambiguous"))
+            return
         for k,v in d.items():
             sub=pointer(p,k)
             if k in ("nodes","works") and isinstance(v,dict):
@@ -148,12 +181,14 @@ class Loader:
                         self.node(obj,self.anchor(file,pointer(sub,ident)))
                         self.walk(obj,file,pointer(sub,ident))
                 continue
-            if k in ("adjacency","adjacency_list","reference_graph") and isinstance(v,dict):
-                for ident,items in v.items():
-                    if isinstance(items,list) and k!="reference_graph":
+            if k in ("adjacency","adjacency_list","reference_graph","citation_graph","references_by_id","outgoing","cites_map","cited_by_map","citations_map","incoming") and isinstance(v,dict) and not owner:
+                if not v or all(isinstance(items,list) for items in v.values()) and not set(v)&{"nodes","edges","works","records","items","results","data"}:
+                    direction=orientation(file+"/"+sub)
+                    for ident,items in v.items():
                         for i,item in enumerate(items):
-                            self.pending.append((ident,item,self.anchor(file,pointer(pointer(sub,ident),i)),"undirected_or_ambiguous"))
-                    else:self.walk(items,file,pointer(sub,ident))
+                            ev=self.anchor(file,pointer(pointer(sub,ident),i))
+                            self.pending.append((item,ident,ev,"cites") if direction=="incoming" else (ident,item,ev,"cites" if direction=="outgoing" else "undirected_or_ambiguous"))
+                else:self.walk(v,file,sub)
                 continue
             if not owner and k in outgoing|incoming|ambiguous and isinstance(v,dict):
                 # Mapping owner ID -> list of endpoints. Explicit field supplies orientation.
@@ -177,8 +212,8 @@ class Loader:
                     for i,x in enumerate(v):
                         loc=pointer(sub,i); ev=self.anchor(file,loc)
                         if isinstance(x,dict):
-                            for wrap in ("citedPaper","citingPaper","paper","work"):
-                                if isinstance(x.get(wrap),dict): x=x[wrap];ev=self.anchor(file,pointer(loc,wrap));break
+                            for wrap in ("citedPaper","citingPaper","citing","citing_id","paper","work"):
+                                if isinstance(x.get(wrap),(dict,str,int)): x=x[wrap];ev=self.anchor(file,pointer(loc,wrap));break
                         target=self.endpoint(x,ev)
                         rel="cites" if k in outgoing|incoming else "undirected_or_ambiguous"
                         self.edge(target,owner,ev,rel) if k in incoming else self.edge(owner,target,ev,rel)
@@ -197,101 +232,142 @@ class Loader:
         if any(k in d for k in ("import_status","imported","already_imported","in_library","local_status","is_imported","import_state","library_status")):
             self.imports.append({"id":n,"record":d,"source":a})
     def pdf(self,path,file):
-        pages=[]
-        try:
-            if shutil.which("pdftotext"):
-                r=subprocess.run(["pdftotext","-layout",str(path),"-"],capture_output=True,timeout=max(1,min(45,self.deadline-time.monotonic())))
-                if r.returncode==0: pages=r.stdout.decode("utf-8","replace").split("\f")
-            if not pages:
-                from pypdf import PdfReader
-                pages=[p.extract_text() or "" for p in PdfReader(path).pages]
-        except Exception as e:self.issues.append({"file":file,"issue":"PDF extraction unavailable: "+type(e).__name__});return
-        if not pages or not any(x.strip() for x in pages):
-            self.issues.append({"file":file,"issue":"no extractable PDF text"});return
-        first=pages[0]
-        def phrase(text):
-            return " ".join(re.findall(r"[^\W_]+",text.casefold()))
-        # Compare only previously observed titles; no guessing a PDF's identity.
+        pages=[]; method=""
+        def poppler(layout=False):
+            if not shutil.which("pdftotext"):return []
+            args=["pdftotext"]+(["-layout"] if layout else [])+[str(path),"-"]
+            r=subprocess.run(args,capture_output=True,timeout=max(1,min(45,self.deadline-time.monotonic())))
+            return r.stdout.decode("utf-8","replace").split("\f") if r.returncode==0 else []
+        def pymupdf():
+            import fitz
+            with fitz.open(path) as doc:return [p.get_text() for p in doc]
+        def pypdf():
+            from pypdf import PdfReader
+            return [p.extract_text() or "" for p in PdfReader(path).pages]
+        for method,extract in (("pdftotext",poppler),("fitz",pymupdf),("pypdf",pypdf),("pdftotext-layout",lambda:poppler(True))):
+            try:
+                pages=extract()
+                if any(p.strip() for p in pages):break
+            except Exception:pass
+        else:
+            pages=[];method="pdf-info"
+        while pages and not pages[-1].strip():pages.pop()
+        info={}
+        if not pages:
+            # Literal Info dictionary strings only; no claim of extracted body.
+            raw=path.read_bytes()
+            for key in ("Title","Author","Subject"):
+                m=re.search(rb"/"+key.encode()+rb"\s*\(([^()]*)\)",raw)
+                if m:info[key]=m.group(1).decode("utf-8","replace")
+            self.advisory_notes.append({"file":file,"issue":"no extractable PDF body; Info metadata only"})
+        self.pdf_pages(file,pages,method,info)
+
+    def pdf_pages(self,file,pages,method="text-fixture",info=None):
+        info=info or {}; first=pages[0] if pages else info.get("Title","")
+        def phrase(text):return " ".join(re.findall(r"[^\W_]+",text.casefold()))
+        def content(text):return set(phrase(text).split())-{"the","of","a","an","in","and","for","to","with","on","by","from","using"}
         known=list(self.nodes.values())
         def title_hits(text):
-            flat=" "+phrase(text)+" "
-            hits={}
+            flat=" "+phrase(text)+" ";hits={}
             for n in known:
                 t=phrase(n["title"])
-                if len(t.split())>=4 and " "+t+" " in flat:
-                    hits.setdefault(t,[]).append(n)
+                if len(t.split())>=3 and " "+t+" " in flat:hits.setdefault(t,[]).append(n)
             return hits
-        top=re.split(r"\bAbstract\b",first,flags=re.I)[0]
+        def unique(matches):
+            # Same DOI records count as one; avoid homonym matches.
+            groups={}
+            for n in matches:
+                key=n["doi"] or next(iter(n["identifiers"].values()),None) or n["raw_id"] or n["id"]
+                groups.setdefault(key,[]).append(n)
+            return next(iter(groups.values()))[0]["id"] if len(groups)==1 else None
+        top=re.split(r"\bAbstract\b|\bIntroduction\b",first,flags=re.I)[0]
         ds=sorted(set(doi(x.group()) for x in DOI.finditer(top)))
-        hits=title_hits(top)
-        matched=[n for ns in hits.values() for n in ns]
+        hits=title_hits(top);matched=[n for ns in hits.values() for n in ns]
         title_dois={n["doi"] for n in matched if n["doi"]}
+        title=matched[0]["title"] if len(hits)==1 else info.get("Title","")
+        if not title:
+            lines=[x.strip() for x in top.splitlines() if len(x.strip())>8 and not DOI.search(x) and not re.search(r"https?://|copyright|journal|volume|received|published|^article$|@",x,re.I)]
+            title=" ".join(lines[:2])[:300]
+            if title:self.advisory_notes.append({"file":file,"issue":"heuristic first-page title; inspect PDF"})
+        anchor=self.anchor(file,"page:1" if pages else "pdf:Info",top[:350])
+        owner=None
         if len(ds)==1 and (not title_dois or ds[0] in title_dois):
-            d={"doi":ds[0],"id":file}
-            if len(hits)==1:d["title"]=matched[0]["title"]
-        elif len(hits)==1 and len(title_dois)<=1:
-            d={"id":file,"title":matched[0]["title"],"doi":next(iter(title_dois),"")}
-            # The DOI may not occur in PDF: keep PDF title as independent evidence;
-            # only match existing identity when title is unique and observed.
-            if d["doi"] not in ds:d["doi"]=""
-        else:
-            d={"id":file}
-            self.issues.append({"file":file,"issue":"PDF owner DOI/title ambiguous or missing; review first page"})
-        anchor=self.anchor(file,"page:1",top[:350])
-        if not d["doi"] and len(hits)==1 and len(title_dois)==1:
-            # Link to existing owner via its uniquely observed title; PDF excerpt
-            # is provenance of the title match, not an independent DOI assertion.
-            owner=next(n["id"] for n in matched if n["doi"] in title_dois)
-            self.nodes[owner]["sources"].append(anchor)
-        else:
-            owner=self.node(d,anchor)
-        # Gather lines in the actual References heading, stopping at subsequent
-        # standalone sections. Numbered entries may span multiple lines/pages.
-        ref_lines=[]; in_refs=False; body=[]
-        for pi,page in enumerate(pages):
-            for li,line in enumerate(page.splitlines()):
-                if re.match(r"^\s*(?:\d+\.?\s+)?(?:References|Bibliography|Literature cited)\s*$",line,re.I):
-                    in_refs=True;continue
-                if in_refs and re.match(r"^\s*(?:Appendix|Acknowledg(?:e)?ments|Author contributions|Supplementary information|Supporting information)\s*$",line,re.I):
-                    in_refs=False;continue
-                if in_refs:ref_lines.append((pi,li,line))
-                else:body.append((pi,li,line))
-        numbered=re.compile(r"^\s*(?:\[(\d+)\]|(\d+)[.)])\s+")
-        entries=[]; current=[]
+            owner=self.node({"doi":ds[0],"id":file,"title":title},anchor)
+        elif len(hits)==1:
+            owner=unique(matched)
+            if owner:self.nodes[owner]["sources"].append(anchor)
+        if not owner:
+            owner=self.node({"id":file,"title":title},anchor)
+            self.advisory_notes.append({"file":file,"issue":"PDF owner identity unconfirmed"})
+        first_two=" ".join(pages[:2])
+        abstract_match=re.search(r"\bAbstract\b\s*[:. -]*([\s\S]+?)(?=\b(?:Introduction|Keywords|Background|1\. Introduction)\b|$)",first_two,re.I)
+        abstract=" ".join(abstract_match.group(1).split())[:2500] if abstract_match else ""
+        heading=re.compile(r"^\s*(?:\d+\.?\s+)?(?:References(?: and Notes)?|Bibliography|Literature Cited|Works Cited)\b\s*[:.]?\s*(.*)$",re.I)
+        stop=re.compile(r"^\s*(?:Appendix|Acknowledg(?:e)?ments|Author contributions|Supplementary information|Supporting information)\s*$",re.I)
+        numbered=re.compile(r"^\s*(?:\[(\d+)\]|(\d+)[.)])\s*")
+        authorstart=re.compile(r"^\s*([A-Z][^\W\d_'-]*(?:[-'][^\W\d_]+)*)\s*(?:,|\s+(?:et al\.|[A-Z]\.?))")
+        yearpat=re.compile(r"\b((?:19|20)\d{2})[a-z]?\b")
+        ref_lines=[];body=[];in_refs=False
+        for pi,page in enumerate(pages,1):
+            for li,line in enumerate(page.splitlines(),1):
+                m=heading.match(line)
+                if m and (not m.group(1) or numbered.match(m.group(1)) or authorstart.match(m.group(1))):
+                    in_refs=True
+                    if m.group(1):ref_lines.append((pi,li,m.group(1)))
+                    continue
+                if in_refs and stop.match(line):in_refs=False;continue
+                (ref_lines if in_refs else body).append((pi,li,line))
+        joined=" ".join(x[2].strip() for x in body if x[2].strip())
+        intro=re.search(r"\b(?:Introduction|Methods|Results)\b",joined,re.I)
+        body_excerpt=" ".join(joined[intro.start() if intro else 0:].split())[:2500]
+        self.pdf_digest.append({"file":file,"method":method,"title":title,"doi":ds[0] if len(ds)==1 else None,"abstract":abstract,"body_excerpt":body_excerpt,"pages":len(pages),"text":pages})
+        if not ref_lines and pages:self.advisory_notes.append({"file":file,"issue":"reference heading not found"})
+        entries=[];current=[]
         for pi,li,line in ref_lines:
-            if numbered.match(line) and current:
+            if (numbered.match(line) or (authorstart.match(line) and (yearpat.search(line) or re.match(r"^\s*[^,]+,\s*[A-Z]\.",line)) and not numbered.match(current[0][2] if current else "")) or (DOI.search(line) and any(DOI.search(x[2]) for x in current) and not numbered.match(current[0][2] if current else ""))) and current:
                 entries.append(current);current=[]
-            current.append((pi,li,line))
+            if line.strip():current.append((pi,li,line))
         if current:entries.append(current)
+        def context_for(label,surname,year):
+            for pi in sorted({x[0] for x in body}):
+                text=" ".join(x[2].strip() for x in body if x[0]==pi)
+                for sentence in re.split(r"(?<!al\.)(?<!e\.g\.)(?<!i\.e\.)(?<=[.!?])\s+(?=[A-Z(])",text):
+                    found=False
+                    if label:
+                        for group in re.findall(r"\[([0-9,;\s\u2013-]+)\]",sentence):
+                            for part in re.split(r"[,;]",group):
+                                nums=re.findall(r"\d+",part)
+                                if len(nums)==1 and int(nums[0])==label or len(nums)==2 and int(nums[0])<=label<=int(nums[1]):found=True
+                    if surname and year and re.search(r"\b"+re.escape(surname)+r"\b[^();]{0,70}(?:\(\s*)?"+year+r"[a-z]?\b",sentence,re.I):found=True
+                    if found:return self.anchor(file,f"page:{pi}",sentence.strip())
+        unresolved=0
         for entry in entries:
-            # For unnumbered layouts, only inspect individual DOI lines; avoid
-            # attaching a DOI found elsewhere in the bibliography to another entry.
-            parts=[entry] if numbered.match(entry[0][2]) else [[x] for x in entry]
-            for part in parts:
-                pi,li,line=part[0]
-                excerpt=" ".join(" ".join(x[2].split()) for x in part)
-                ds=sorted(set(doi(m.group()) for m in DOI.finditer(excerpt)))
-                ev=self.anchor(file,f"page:{pi+1}:line:{li+1}",excerpt)
-                targets=[]
-                if len(ds)==1:
-                    targets=[self.node({"doi":ds[0]},ev)]
-                elif not ds:
-                    hits=title_hits(excerpt)
-                    if len(hits)==1:
-                        matches=next(iter(hits.values()))
-                        ids={n["doi"] or n["raw_id"] for n in matches if n["doi"] or n["raw_id"]}
-                        if len(ids)==1:targets=[matches[0]["id"]]
-                label=numbered.match(line)
-                context=None
-                if label:
-                    lab=label.group(1) or label.group(2)
-                    pat=re.compile(r"\["+re.escape(lab)+r"\]")
-                    for j,ln,txt in body:
-                        m=pat.search(txt)
-                        if m:
-                            context=self.anchor(file,f"page:{j+1}:line:{ln+1}",txt.strip());break
-                for t in targets:self.edge(owner,t,ev,context=context)
-        self.issues.append({"file":file,"issue":"PDF extraction conservative: DOI or unique previously observed title in references; inspect wrapped/non-DOI author-year references manually"})
+            pi,li,line=entry[0];excerpt=" ".join(" ".join(x[2].split()) for x in entry)
+            ev=self.anchor(file,f"page:{pi}:line:{li}",excerpt)
+            label=numbered.match(line); stripped=excerpt[label.end():] if label else excerpt
+            am=authorstart.match(stripped);ym=yearpat.search(stripped)
+            surname=am.group(1) if am else "";year=ym.group(1) if ym else ""
+            target=None; ids=sorted({doi(m.group()) for m in DOI.finditer(excerpt)})
+            explicit={}
+            for key,pat in (("arxiv",r"arXiv:\s*(\d{4}\.\d{4,5}(?:v\d+)?)"),("pmid",r"PMID[:\s]+(\d+)"),("pmcid",r"\b(PMC\d+)\b")):
+                m=re.search(pat,excerpt,re.I)
+                if m:explicit[key]=m.group(1).lower()
+            if len(ids)==1:target=self.node({"doi":ids[0],**explicit},ev)
+            elif not ids and explicit:target=self.node(explicit,ev)
+            elif not ids:
+                hits=title_hits(excerpt)
+                if len(hits)==1:
+                    matches=next(iter(hits.values()))
+                    if surname:matches=[n for n in matches if not n["authors"] or surname.casefold() in phrase(n["authors"][0]).split()]
+                    target=unique(matches)
+                if not target and surname and year:
+                    matches=[n for n in known if n["year"]==int(year) and n["authors"] and surname.casefold() in phrase(n["authors"][0]).split() and len(content(n["title"])&content(stripped))>=3]
+                    target=unique(matches)
+            if target:
+                context=context_for(int(label.group(1) or label.group(2)) if label else None,surname,year)
+                self.edge(owner,target,ev,context=context)
+            else:unresolved+=1
+        if unresolved:self.advisory_notes.append({"file":file,"issue":f"{unresolved} unresolved PDF reference entries"})
     def load(self):
         for path in sorted(self.root.rglob("*"),key=lambda p:(p.suffix.lower()==".pdf",str(p))):
             if time.monotonic()>self.deadline:
@@ -306,7 +382,7 @@ class Loader:
                     data=json.loads(path.read_text(encoding="utf-8-sig"))
                     if path.name.lower()=="case.json":
                         # Case metadata is not a citation source; only explicit embedded materials.
-                        for k in ("reference_graph","graph","sources","records","papers","local_import_state","import_state"):
+                        for k in ("reference_graph","citation_graph","adjacency","references_by_id","cited_by_map","graph","sources","records","papers","local_import_state","import_state"):
                             if k in data:self.walk(data[k],file,pointer("",k))
                     else:self.walk(data,file)
                 elif ext in (".jsonl",".ndjson"):
@@ -331,4 +407,4 @@ class Loader:
                         self.node(obj,self.anchor(file,"bib:"+m.group(1)))
             except Exception as e:self.issues.append({"file":file,"issue":"parse error: "+type(e).__name__+": "+str(e)[:160]})
         for s,t,a,r in self.pending:self.edge(self.endpoint(s,a),self.endpoint(t,a),a,r)
-        return {"nodes":list(self.nodes.values()),"edges":self.edges,"files":self.files,"issues":self.issues,"imports":self.imports,"requests":self.requests}
+        return {"nodes":list(self.nodes.values()),"edges":self.edges,"files":self.files,"issues":self.issues,"warnings":self.issues,"advisory_notes":self.advisory_notes,"pdf_digest":self.pdf_digest,"imports":self.imports,"requests":self.requests}
