@@ -1,0 +1,33 @@
+{
+  "example_only": true,
+  "case_id": "illustration-only",
+  "status": "partial",
+  "candidates": [
+    {
+      "title": "Illustrative calibration foundation",
+      "selection": "include",
+      "sources": [
+        {
+          "file": "case.json",
+          "locator": "/reference_graph/nodes/1"
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "source": "illustrative seed canonical ID",
+      "target": "illustrative reference canonical ID",
+      "relation": "cites",
+      "evidence": [
+        {
+          "file": "case.json",
+          "locator": "/reference_graph/edges/0"
+        }
+      ]
+    }
+  ],
+  "uncertainty": [
+    "示意输出（非正式评测结果）; abbreviated, IDs are placeholders; local-only and semantic review pending."
+  ]
+}

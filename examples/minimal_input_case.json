@@ -1,0 +1,35 @@
+{
+  "example_only": true,
+  "case_id": "illustration-only",
+  "seed": "synthetic-seed",
+  "output_contract": {
+    "fields": [
+      "case_id",
+      "status",
+      "candidates",
+      "edges",
+      "uncertainty"
+    ]
+  },
+  "reference_graph": {
+    "nodes": [
+      {
+        "id": "synthetic-seed",
+        "title": "Illustrative calibration method",
+        "year": 2022
+      },
+      {
+        "id": "synthetic-ref",
+        "title": "Illustrative calibration foundation",
+        "year": 2018
+      }
+    ],
+    "edges": [
+      {
+        "source": "synthetic-seed",
+        "target": "synthetic-ref",
+        "relation": "cites"
+      }
+    ]
+  }
+}
