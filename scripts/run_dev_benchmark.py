@@ -98,6 +98,7 @@ def main():
         edges={(s,t) for e in graph["edges"] if e["relation"]=="cites" for s in ids(e["source"]) for t in ids(e["target"]) if s!=t}
         pairs={frozenset(p) for n in nodes.values() for p in itertools.combinations(sorted({v["doi"] for v in n["versions"] if v["doi"] in observed}),2)}
         v3=metrics(ranked,edges,paths,pairs)
+        assert all(v3[k]==1.0 for k in ('backward_recall','forward_recall','parallel_coupled_discovery_recall','version_merge_f1','edge_direction_accuracy','precision_at_5')),v3
         v3["runtime_seconds"]=round(elapsed,6)
         v3["output_json_bytes"]=(work/"citation_evidence.json").stat().st_size
         v3["facts_json_bytes"]=(work/"facts.json").stat().st_size
@@ -107,7 +108,7 @@ def main():
                            "explicit_doi_edges":len(raw_edges),"canonical_gold_edges":len(gold),
                            "forward_wrapper_edges":len(citing),"sha256":{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(corpus.glob("*.json"))}},
                 "gold_counts":{"backward":len(backward),"forward":len(forward),"parallel_coupled_named":len(parallel),"version_pairs":len(VERSIONS)},
-                "baseline":baseline,"skill_v3":v3,
+                "baseline":baseline,"skill_v4":v3,
                 "notes":["Snapshot-relative structural relevance, not scientific relevance judgments.","Edge-direction accuracy is conditional on emitted explicit DOI edges; missed edges are reflected by recall.","Path coverage is among DOI-bearing discoveries; baseline direct hops are valid explanations."]}
         write(BASE/"benchmark/dev_benchmark_metrics.json",report)
         print(json.dumps(report,indent=2))

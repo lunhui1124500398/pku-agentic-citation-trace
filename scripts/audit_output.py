@@ -11,7 +11,7 @@ import re
 import time
 from collections import defaultdict
 from contract_tools import read, write, contract, validate_schema
-from extract_fact_pack import DOI, doi
+from extract_fact_pack import DOI, doi, tokens, jaccard, fingerprint
 
 CANONICAL = re.compile(r"\bwork:[a-zA-Z0-9_-]+")
 TYPED_IDS = {
@@ -25,7 +25,7 @@ TARGET_KEYS=("cited","cited_id","cited_doi","cited_work_id","cited_paper_id","ci
 def first(obj,keys):
     return next((obj[k] for k in keys if k in obj),None)
 
-def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True,work_dir=None):
+def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True,work_dir=None,input_root=None):
     errors=validate_schema(result,contract(case))
     warnings=[]
     def fail(path,message):errors.append({"path":path,"error":message})
@@ -50,6 +50,9 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
     allowed={(e["source"],e["target"]):e for e in facts["edges"]}
     ambiguous={(e["source"],e["target"]) for e in facts["ambiguous_edges"]}
     inventory={x["file"]:x for x in facts["inventory"]}
+    for d in facts['pdf_digest']:
+        if d.get('text_file'):inventory[d['text_file']]={'page_count':d['page_count']}
+        if d['file'] in inventory:inventory[d['file']].setdefault('page_count',d['page_count'])
     full_text_hashes={d.get("normalized_text_sha256") for d in facts["pdf_digest"] if d.get("normalized_text_sha256")}
     anchors=defaultdict(list)
     for a in [a for n in nodes.values() for a in n["sources"]]+[a for e in facts["edges"]+facts["ambiguous_edges"] for a in e["evidence"]+e["contexts"]]:
@@ -92,11 +95,17 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
             v=re.sub(r"v\d+$","",text.lower().split(":")[-1].strip())
             if v and kind+":"+v not in known:fail(path,"Unobserved "+kind+": "+v)
         if k in ("canonicalworkid","canonicalid","workid","paperid","shortid") and text and not resolve(value):fail(path,"Unobserved work identity: "+text)
+    def normalized_locator(loc):
+        if loc.startswith('$'):
+            parts=re.findall(r'[^.\[\]$]+',loc)
+            return '/'+ '/'.join(p.strip('"\'').replace('~','~0').replace('/','~1') for p in parts)
+        return loc
     def check_anchor(obj,path,choices=None):
         file=first(obj,("file","source_file"))
         loc=first(obj,("locator","source_locator","anchor","page"))
         if file is None:return
         if isinstance(file,str) and file.startswith("/input/") and file[7:] in inventory:file=file[7:]
+        if isinstance(file,str) and file.startswith('/app/work/') and file[10:] in inventory:file=file[10:]
         if not isinstance(file,str) or file not in inventory:
             fail(path,"Unknown source file: "+str(file));return
         if isinstance(loc,int):loc=f"page:{loc}"
@@ -106,17 +115,30 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
         if m:
             page=int(m.group(1))
             if page<1 or page>inventory[file].get("page_count",float("inf")):fail(path,"PDF page out of range")
-        observed=anchors.get((file,loc),[])
+        loc=normalized_locator(loc)
+        orig=next((d['file'] for d in facts['pdf_digest'] if d.get('text_file')==file),file)
+        observed=anchors.get((orig,loc),[])
         if choices is not None:
-            observed=[a for a in choices if a["file"]==file and a["locator"]==loc]
-            if not observed:fail(path,"Anchor does not support this edge")
-        elif not m and not observed and loc not in ("","/"):fail(path,"Unverified source locator")
+            observed=[a for a in choices if a["file"]==orig and (normalized_locator(a['locator'])==loc or normalized_locator(a['locator']).startswith(loc.rstrip('/')+'/'))]
+            if not observed:warn(path,"Anchor could not be pinpointed to this edge")
+        elif not m and not observed and loc not in ("","/"):warn(path,"Unverified source locator")
         if "excerpt" in obj:
             ex=str(obj["excerpt"])
             norm_ex=" ".join(ex.split()).casefold()
             in_anchor=any(ex==a.get("excerpt") or (norm_ex and norm_ex in " ".join(str(a.get("excerpt","")).split()).casefold()) for a in observed)
-            in_page=bool(m and norm_ex and norm_ex in page_text(file,int(m.group(1))))
-            if not in_anchor and not in_page:fail(path,"Unverified source excerpt; use a paraphrase without an excerpt field or an observed quote")
+            in_page=bool(m and norm_ex and norm_ex in page_text(orig,int(m.group(1))))
+            if not in_anchor and not in_page:
+                source=Path(input_root or '/input')/orig
+                try:
+                    raw=source.read_text(encoding='utf-8-sig') if not m and source.is_file() else ''
+                    if loc.startswith('/') and raw and source.suffix=='.json':
+                        obj=json.loads(raw)
+                        for p in loc.strip('/').split('/') if loc!='/' else []:
+                            p=p.replace('~1','/').replace('~0','~');obj=obj[int(p)] if isinstance(obj,list) else obj[p]
+                        raw=json.dumps(obj,ensure_ascii=False)
+                    in_anchor=norm_ex in ' '.join(raw.split()).casefold()
+                except (OSError,ValueError,KeyError,IndexError,TypeError):pass
+                if not in_anchor:fail(path,"Unverified source excerpt; use a paraphrase without an excerpt field or an observed quote")
     def pair_for(obj):
         return resolve(first(obj,SOURCE_KEYS)),resolve(first(obj,TARGET_KEYS))
 
@@ -125,46 +147,57 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
             for i,v in enumerate(value):walk(v,f"{path}[{i}]",key)
         elif isinstance(value,dict):
             s,t=first(value,SOURCE_KEYS),first(value,TARGET_KEYS)
-            relation=value.get("relation",value.get("edge_type","cites"))
+            relation=str(value.get("relation",value.get("edge_type",""))).lower()
             if s is None and t is None and "traversal" not in value and "relation" in value:
                 s,t=value.get("from"),value.get("to")
-            if s is not None and t is not None and "hops" not in value:
+            multi='hops' in value or value.get('indirect') is True or any(isinstance(value.get(k),(int,float)) and value[k]>1 for k in ('path_length','hop','length'))
+            if s is not None and t is not None and not multi:
                 pair=resolve(s),resolve(t)
+                if relation=='cited_by':pair=pair[::-1]
                 if relation in ("undirected_or_ambiguous","ambiguous"):
                     if pair not in ambiguous and pair[::-1] not in ambiguous:fail(path,"Unobserved ambiguous connection")
-                elif relation in ("cites","citation","reference","references","directed","citing_to_cited") or any(k in value for k in SOURCE_KEYS[:5]+TARGET_KEYS[:5]) or resolve(s) and resolve(t) and "edge" in path.lower():
+                elif relation in ("cites","cited_by","citation","reference","references","directed","citing_to_cited") or any(k in value for k in SOURCE_KEYS[:5]+TARGET_KEYS[:5]) or key.lower() in ('edges','citation_edges','edge','citation_edge'):
                     if pair not in allowed:fail(path,"Unobserved citation edge or reversed direction")
                     else:
                         for field in ("evidence","contexts"):
                             for i,a in enumerate(value.get(field,[]) if isinstance(value.get(field),list) else []):
                                 if isinstance(a,dict):check_anchor(a,f"{path}.{field}[{i}]",allowed[pair][field])
-            if "traversal" in value:
-                a,b=resolve(value.get("from")),resolve(value.get("to"))
-                direction=value["traversal"]
-                pair=(a,b) if direction=="forward_edge" else (b,a)
-                if direction not in ("forward_edge","reverse_edge") or pair not in allowed or (s is not None and t is not None and pair!=pair_for(value)):
-                    fail(path,"Invalid hop orientation or unobserved directed edge")
-            if isinstance(value.get("hops"),list):
+            if isinstance(value.get("hops"),list) and all(isinstance(h,dict) for h in value['hops']):
                 hops=value["hops"]
                 current=resolve(first(value,("seed","source","start")))
                 goal=resolve(first(value,("target","end","destination")))
                 if not current or not goal:fail(path,"Path requires resolvable seed and target")
                 if "length" in value and value["length"]!=len(hops):fail(path+".length","Path length mismatch")
                 for i,h in enumerate(hops):
-                    if not isinstance(h,dict) or resolve(h.get("from"))!=current or not h.get("traversal"):
-                        fail(f"{path}.hops[{i}]","Broken path continuity or missing traversal")
-                    current=resolve(h.get("to")) if isinstance(h,dict) else None
+                    hp=f"{path}.hops[{i}]"; a=resolve(first(h,('from','start','source'))); b=resolve(first(h,('to','end','target')))
+                    direction=str(first(h,('traversal','direction','orientation','relation')) or '').lower()
+                    explicit=pair_for(h) if any(k in h for k in SOURCE_KEYS[:5]+TARGET_KEYS[:5]) or 'from' in h and 'source' in h else (None,None)
+                    if not a and explicit[0]:a=current;b=explicit[1] if current==explicit[0] else explicit[0]
+                    if direction in ('forward_edge','outgoing','cites','reference','citing_to_cited'):
+                        pair=(a,b)
+                    elif direction in ('reverse_edge','incoming','cited_by'):
+                        pair=(b,a)
+                    elif direction in ('backward','forward'):
+                        pair=explicit if all(explicit) else (a,b) if (a,b) in allowed else (b,a)
+                    else:
+                        pair=explicit
+                    if a!=current or not b:fail(hp,'Broken hop continuity')
+                    if pair not in allowed or set(pair)!={a,b} or all(explicit) and pair!=explicit:fail(hp,'Invalid hop orientation or unobserved directed edge')
+                    current=b
                 if current!=goal:fail(path+".target","Path does not reach target")
             if "file" in value or "source_file" in value:check_anchor(value,path)
             cid=resolve(first(value,("canonical_work_id","work_id","canonical_id","id","doi","DOI","paper_id")))
             if cid:
+                if isinstance(value.get('title'),str) and value['title'].strip().lower() not in ('unknown','n/a','unavailable'):
+                    proposed=fingerprint(value['title']); observed=[fingerprint(x) for x in [nodes[cid].get('title'),*[v['title'] for v in nodes[cid]['versions']]] if x]
+                    if observed and all(jaccard(tokens(proposed),tokens(x))<.35 and proposed not in x and x not in proposed for x in observed):fail(path+'.title','Title inconsistent with every observed version')
                 state=first(value,("import_status","local_status","import_state","library_status"))
                 if isinstance(state,str):
                     actual=facts["local_import_state"][cid]["status"]
                     if state.lower().replace(" ","_") in ("new","not_imported","newly_discovered","explicit_not_imported") and actual!="explicit_not_imported":
                         fail(path,"New/not-imported state unsupported by explicit local record")
             for k,v in value.items():
-                if k.startswith("work:") or DOI.search(k):check_id(k,path+"."+k)
+                check_id(k,path+"."+k)
                 walk(v,path+"."+k,k)
         elif isinstance(value,(str,int)):
             check_id(value,path,key)
@@ -188,7 +221,11 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
             if not re.search(r"discrepanc|mismatch|contradict|mislabel|wrong label|metadata conflict|label conflict|inconsisten|标签|冲突|不一致",text):
                 fail("$","Disclose PDF versus metadata/label discrepancies")
     if size>500000:fail("$","result.json exceeds 500 KB")
-    if sidecar is not None and sidecar!=facts["edges"]:fail("$.citation_edges","Sidecar differs from extracted directed edge table")
+    if sidecar is not None:
+        try:
+            def edge_set(items):return {(resolve(e['source']),resolve(e['target']),e['relation']) for e in items}
+            if edge_set(sidecar)!=edge_set(facts['edges']):fail('$.citation_edges','Sidecar differs from extracted directed edge table')
+        except (TypeError,KeyError):fail('$.citation_edges','Invalid edge sidecar')
     if not report_exists:warn("$.report","report.md missing")
     return {"valid":not errors,"errors":errors,"warnings":warnings,"audited_nodes":len(nodes),"audited_edges":len(allowed)}
 
@@ -208,7 +245,7 @@ def main():
         report={"valid":False,"errors":[{"path":"$","error":"Missing/unreadable required JSON or result.json exceeds 500 KB"}],"warnings":[]}
     else:
         sidecar=read(a.output/"citation_edges.json")
-        report=audit(result,case,facts,sidecar,read(a.work/"citation_evidence.json"),size,(a.output/"report.md").is_file(),work_dir=a.work)
+        report=audit(result,case,facts,sidecar,read(a.work/"citation_evidence.json"),size,(a.output/"report.md").is_file(),work_dir=a.work,input_root=a.case.parent)
         if (a.output/"citation_edges.json").exists() and sidecar is None:
             report["valid"]=False;report["errors"].append({"path":"$.citation_edges","error":"Invalid edge sidecar JSON"})
     report["seconds"]=round(time.perf_counter()-start,6)

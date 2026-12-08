@@ -1,14 +1,6 @@
 {
   "max_hops": 3,
   "branch_similarity": 0.02,
-  "min_new_ratio": 0.1,
-  "max_nodes_per_layer": 100,
   "parallel_similarity": 0.22,
-  "title_similarity": 0.9,
-  "author_overlap": 0.67,
-  "co_citation_weight": 0.35,
-  "coupling_weight": 0.35,
-  "term_weight": 0.3,
-  "trace_budget_seconds": 720,
-  "finalize_budget_seconds": 780
+  "render_lineage": true
 }

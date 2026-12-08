@@ -5,9 +5,9 @@ sys.dont_write_bytecode = True
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import copy, time, hashlib
-from contract_tools import write, read, contract, validate_schema
-from extract_fact_pack import Loader, extract
-from run_citation_engine import run, seed_ids
+from contract_tools import write, read, contract, validate_schema, synthesize_contract_draft
+from extract_fact_pack import Loader, extract, resolve, doi, parse_unstructured_ref, metadata, sequel_conflict
+from run_citation_engine import run, seed_ids, analyze, preferred_paths
 from audit_output import audit
 
 def synthetic_pdf(path,pages):
@@ -28,9 +28,197 @@ def synthetic_pdf(path,pages):
     buf+=f"trailer\n<< /Size {len(offsets)} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
     path.write_bytes(buf)
 
+def v4_regression(root):
+    from compile_workspace import compile_workspace
+    from tracer_sdk import WorkspaceSDK
+    from unittest.mock import patch
+    inp=root/'v4-input';inp.mkdir();work=root/'v4-work';out=root/'v4-output'
+    a='Remote sensing calibration pipeline'; b='Bayesian spatial uncertainty estimator'
+    pages={'a.pdf':[f'{a}\nAda Stone\n2021\nAbstract: Calibration.\nIntroduction\nWe use Lake (2018).\n',f'References\nLake, B. (2018). {b}.'],
+           'b.pdf':[f'{b}\nBo Lake\n2018\nAbstract: Estimation.\nIntroduction\nWe compare Stone (2021).\n',f'References\nStone, A. (2021). {a}.']}
+    for f,ps in pages.items():synthetic_pdf(inp/f,ps)
+    def graph_for(order):
+        loader=Loader(inp,work=work)
+        for f in order:loader.pdf_pages(f,pages[f])
+        raw={'nodes':list(loader.nodes.values()),'edges':loader.edges,'files':[],'issues':[],'imports':[]}
+        g=resolve(raw,{})
+        return {(g['nodes'][e['source']]['title'],g['nodes'][e['target']]['title']) for e in g['edges']}
+    assert graph_for(pages)==graph_for(reversed(pages))=={(a,b),(b,a)}
+    seed='10.99999/v4.seed'; middle='10.99999/v4.middle'; origin='10.99999/v4.origin'
+    write(inp/'records.json',{'message':{'items':[
+        {'DOI':seed,'title':'Ocean circulation prediction model','author':[{'family':'Stone'}],'year':2022,'reference':[{'unstructured':'Lake, B. (2018). Bayesian spatial uncertainty estimator.'},{'DOI':middle},{'unstructured':'Vale, A. (2019). Shared ambiguous optical method.'}]},
+        {'DOI':middle,'title':'Numerical integration framework','reference':[{'DOI':origin}]},
+        {'DOI':origin,'title':'Ancient discrete algebra theorem'},
+        {'DOI':'10.99999/v4.x','title':'Shared ambiguous optical method','year':2019,'authors':['Ada Vale']},
+        {'DOI':'10.99999/v4.y','title':'Shared ambiguous optical method','year':2019,'authors':['Ada Vale']} ]}})
+    write(inp/'local_a.json',{'id':'1','title':'Local unrelated alpha work','authors':['One Person'],'year':2001})
+    write(inp/'local_b.json',{'id':'1','title':'Local unrelated beta work','authors':['Other Person'],'year':2001})
+    case={'case_id':'v4-synthetic','seed_doi':seed,'output_contract':{'type':'object','additionalProperties':False,'required':['case_id','status','candidates','paths','uncertainty'],'properties':{
+        'case_id':{'type':'string'},'status':{'enum':['success','partial']},'candidates':{'type':'array','minItems':1,'items':{'type':'object','additionalProperties':False,'required':['work_id','title','reason'],'properties':{'work_id':{'type':'string'},'title':{'type':'string'},'reason':{'type':'string','minLength':1}}}},
+        'paths':{'type':'array','minItems':1,'items':{'type':'object','additionalProperties':False,'required':['source','target','path_length'],'properties':{'source':{'type':'string'},'target':{'type':'string'},'path_length':{'type':'integer'}}}},'uncertainty':{'type':'array','minItems':1,'items':{'type':'string'}}}}}
+    c=inp/'case.json';write(c,case)
+    def supplied(loader,path,file):loader.pdf_pages(file,pages[file]);loader.files[-1]['page_count']=len(pages[file])
+    with patch.object(Loader,'pdf',supplied):facts,e=compile_workspace(c,inp/'task.md',inp,work,out)
+    assert read(work/'audit_report.json')['valid'],read(work/'audit_report.json')
+    assert read(out/'result.json')['candidates']
+    assert len([n for n in facts['nodes'].values() if '1' in n['aliases']])==2
+    assert any(len(r['candidate_work_ids'])==2 for r in facts['unresolved_references'])
+    sdk=WorkspaceSDK(work,out,c); s=sdk.seed('S1')['id']; t=sdk.work(origin)['id']; path=sdk.path(s,t,'backward')
+    assert path['length']==2 and any(x['id']==t and x['hop']==2 for x in e['candidates'])
+    assert any(facts['nodes'][edge['target']]['title']==b for edge in facts['edges'] if edge['source']==s)
+    for hop in path['hops']:hop['traversal']='backward'
+    custom={'summary':{'source':s,'target':t,'path_length':2},'path':path,'sources':[{'file':'records.json','locator':'$.message.items[0]'}]}
+    loose={'case_id':'v4-synthetic','output_contract':{'type':'object'}}
+    assert audit(custom,loose,facts,read(out/'citation_edges.json'),e,work_dir=work)['valid']
+    path['hops'][0]['traversal']='cites';assert audit(custom,loose,facts,evidence=e,work_dir=work)['valid']
+    write(work/'reviews.json',{'reviews':{'C1':{'reason':'Reviewed local scientific interpretation.'}}})
+    script=Path(__file__).with_name('tracer_sdk.py')
+    subprocess.run([sys.executable,'-I','-X','utf8',str(script),'apply','--case',str(c),'--work',str(work),'--output',str(out)],check=True)
+    assert read(out/'result.json')['candidates'][0]['reason']=='Reviewed local scientific interpretation.'
+    before=(out/'result.json').read_bytes();bad=read(out/'result.json');bad['candidates'][0]['reason']='Invented DOI 10.99999/v4.fake'
+    try:sdk.save_result(bad)
+    except SystemExit as exc:assert exc.code==1
+    else:raise AssertionError('Invalid update accepted')
+    assert (out/'result.json').read_bytes()==before
+
+def release_regression(root):
+    from tracer_sdk import WorkspaceSDK
+    inp=root/'release-input'; inp.mkdir()
+    work=root/'release-work'; work.mkdir()
+    out=root/'release-output'
+    foundation='Sparse adaptive spatial calibration algorithms'
+    titles=['Synthetic optical tracking experiment','Synthetic acoustic tracking experiment']
+    pages={}
+    for i,title in enumerate(titles):
+        pages[f'paper{i}.pdf']=[f'{title}\nAda Stone\n2022\nAbstract: A synthetic experiment.\nIntroduction\nWe use Vale (2020).',
+                               f'References\nVale, A. (2020). {foundation}.']
+    loader=Loader(inp,work=work)
+    for file,text in pages.items():
+        synthetic_pdf(inp/file,text)
+        loader.pdf_pages(file,text)
+    raw={'nodes':list(loader.nodes.values()),'edges':loader.edges,'files':[],'issues':[],'imports':[]}
+    graph=resolve(raw,{})
+    shared=[k for k,n in graph['nodes'].items() if n['title']==foundation]
+    assert len(shared)==1,shared
+    owners=[next(k for k,n in graph['nodes'].items() if n['title']==t) for t in titles]
+    assert {(edge['source'],edge['target']) for edge in graph['edges']}=={(k,shared[0]) for k in owners}
+    graph.update(local_import_state={k:{'status':'unknown'} for k in graph['nodes']},pdf_digest=[{'owner':k} for k in owners],ambiguous_edges=[])
+    evidence=analyze(graph,[owners[0]],read(Path(__file__).resolve().parent.parent/'config/defaults.json'))
+    assert any(c['id']==owners[1] and c['signals'][0]['coupling_count']>=1 for c in evidence['candidates'])
+    # Real PDF extraction when a reader is available; the page fixture above
+    # also verifies the complete resolver on hosts with only the Info fallback.
+    actual=Loader(inp,work=work).load()
+    if all(d['method']!='pdf-info' for d in actual['pdf_digest']):
+        actual_graph=resolve(actual,{})
+        actual_shared=[k for k,n in actual_graph['nodes'].items() if n['title']==foundation]
+        assert len(actual_shared)==1 and sum(e['target']==actual_shared[0] for e in actual_graph['edges'])==2
+
+    assert doi('10.1101/2020.07.22.211482.10.1101/2020.07.22.211482')=='10.1101/2020.07.22.211482'
+    assert parse_unstructured_ref('Vale, A. Sparse adaptive spatial calibration algorithms. Journal 1923-1930 (2020).')['year']==2020
+    assert metadata({'DOI':'10.48550/arXiv.2205.15019'})['identifiers']['arxiv']=='2205.15019'
+    arxiv=Loader(inp,work=work)
+    arxiv.node({'doi':'10.48550/arXiv.2205.15019','title':'A synthetic reference'},arxiv.anchor('datacite.json','/0'))
+    arxiv.node('arXiv:2205.15019',arxiv.anchor('arxiv.json','/0'))
+    resolved=resolve({'nodes':list(arxiv.nodes.values()),'edges':[],'files':[],'issues':[],'imports':[]},{})
+    assert len(resolved['nodes'])==1 and any(e['rule']=='exact arxiv' for c in resolved['identity_clusters'] for e in c['merge_evidence'])
+    assert sequel_conflict({'title':'Novel Model 2 calibration'},{'title':'Novel Model 3 calibration'})
+    assert sequel_conflict({'title':'Calibration Part II'},{'title':'Calibration Part III'})
+    assert not sequel_conflict({'title':'A 3-track calibration'},{'title':'A three-track calibration'})
+    shorter={'target':'T','seed':'S2','length':2,'direction':'forward'}
+    longer={'target':'T','seed':'S1','length':3,'direction':'backward'}
+    mixed={'target':'T','seed':'S3','length':1,'direction':'mixed'}
+    assert preferred_paths({'directed_paths':[longer,shorter],'paths':[mixed]})['T']==shorter
+
+    # Use a separate structured-only CLI fixture so stdlib hosts can execute Step 1.
+    inp=root/'contract-input'; inp.mkdir(); work=root/'contract-work'; out=root/'contract-output'
+    seed='10.99999/release.seed'; citer='10.99999/release.citer'
+    write(inp/'records.json',{'message':{'items':[
+        {'DOI':seed,'title':'Synthetic seed calibration method','year':2020,'authors':['A Vale']},
+        {'DOI':citer,'title':'Synthetic citer calibration method','year':2021,'authors':['A Stone'],'reference':[{'DOI':seed},
+          {'unstructured':'Vale, A. (2020). Shared ambiguous optical method.'}]},
+        {'DOI':'10.99999/release.x','title':'Shared ambiguous optical method','year':2020,'authors':['A Vale']},
+        {'DOI':'10.99999/release.y','title':'Shared ambiguous optical method','year':2020,'authors':['A Vale']}
+    ]}})
+    schema={'$defs':{'finding':{'type':'string','minLength':3}},'allOf':[
+        {'type':'object','required':['case_id','status'],'properties':{'case_id':{'type':'string'},'status':{'enum':['success','partial']}}},
+        {'type':'object','required':['key_findings','network_summary','selected_papers'],'properties':{
+            'key_findings':{'type':'array','minItems':1,'items':{'$ref':'#/$defs/finding','minLength':8}},
+            'network_summary':{'type':'object'},
+            'selected_papers':{'type':'array','minItems':1,'items':{'type':'object','required':['work_id'],'properties':{'work_id':{'type':'string'}}}}}}
+    ]}
+    c=inp/'case.json'; case={'case_id':'release-synthetic','seed_doi':seed,'output_contract':schema};write(c,case)
+    script=Path(__file__).with_name('compile_workspace.py')
+    def compile_cli(work,out):
+        return subprocess.run([sys.executable,'-I','-X','utf8',str(script),'--case',str(c),'--task',str(inp/'task.md'),'--input-root',str(inp),'--work',str(work),'--output',str(out)],capture_output=True,text=True,encoding='utf-8')
+    proc=compile_cli(work,out)
+    assert proc.returncode==0,proc.stderr+proc.stdout
+    facts=read(work/'facts.json');evidence=read(work/'citation_evidence.json');result=read(out/'result.json')
+    assert 'input_root' not in facts and read(work/'audit_report.json')['valid']
+    assert (work/'citation_lineage.svg').is_file()
+    assert (out/'citation_lineage.svg').is_file()==(out/'citation_lineage.png').is_file()
+    assert result['key_findings'] and result['network_summary']['directed_edges']>=1
+    assert not validate_schema(result,schema)
+    # Unknown array names are projected from observed domain objects using
+    # the resolved item schema, including local reference siblings.
+    item_schemas={
+        'sources_table':{'type':'object','required':['file','locator'],'properties':{'file':{'type':'string'},'locator':{'type':'string'}}},
+        'work_table':{'type':'object','required':['work_id','title'],'properties':{'work_id':{'type':'string'},'title':{'type':'string'}}},
+        'link_table':{'type':'object','required':['source','target'],'properties':{'source':{'type':'string'},'target':{'type':'string'}}},
+        'route_table':{'type':'object','required':['source','target','path_length'],'properties':{'source':{'type':'string'},'target':{'type':'string'},'path_length':{'type':'integer'}}},
+        'finding_table':{'type':'object','required':['finding'],'properties':{'finding':{'type':'string','minLength':5}}}
+    }
+    referenced={'$defs':{**item_schemas,'body':{'type':'object','required':list(item_schemas),'properties':{
+        k:{'type':'array','minItems':1,'items':{'$ref':f'#/$defs/{k}'}} for k in item_schemas}}},
+        '$ref':'#/$defs/body','minProperties':5}
+    projected=synthesize_contract_draft(case,referenced,facts,evidence)
+    assert not validate_schema(projected,referenced),validate_schema(projected,referenced)
+    assert all(projected[k] for k in item_schemas) and projected['finding_table'][0]['finding']!='unknown'
+    for combiner in ('anyOf','oneOf'):
+        alt={combiner:[{'type':'object','required':['network_summary'],'properties':{'network_summary':{'type':'object'}}},{'type':'string'}]}
+        sample=synthesize_contract_draft(case,alt,facts,evidence)
+        assert 'network_summary' in sample and not validate_schema(sample,alt)
+    recursive={'type':'object','properties':{'child':{'$ref':'#'},'value':{'type':'string'}}}
+    assert not validate_schema({'child':{'value':'observed'}},recursive)
+    sdk=WorkspaceSDK(work,out,c)
+    s=sdk.work(seed)['id'];t=sdk.work(citer)['id']
+    unresolved=[r for r in facts['unresolved_references'] if len(r['candidate_work_ids'])==2]
+    assert unresolved and any(e['source']==t and facts['nodes'][e['target']]['title']=='Shared ambiguous optical method' and not facts['nodes'][e['target']]['doi'] for e in facts['edges'])
+    loose={'case_id':'release-synthetic','output_contract':{'type':'object'}}
+    for start,end in ((t,s),(s,t)):
+        custom={'path':{'seed':start,'target':end,'hops':[{'from':start,'to':end,'direction':'forward'}]}}
+        custom['sources']=[{'file':'records.json','locator':'$.message.items[0]','excerpt':'Synthetic seed calibration method'}]
+        assert audit(custom,loose,facts,evidence=evidence,input_root=inp)['valid']
+    bad={'path':{'seed':s,'target':t,'hops':[{'from':s,'to':t,'direction':'forward_edge'}]}}
+    assert not audit(bad,loose,facts,evidence=evidence)['valid']
+
+    # An unsatisfiable constraint must retain the best-effort checkpoint and exact diagnostics.
+    case['output_contract']['allOf'].append({'required':['unavailable','broken_ref'],'properties':{
+        'unavailable':{'type':'string','pattern':'^UNOBTAINABLE$'},'broken_ref':{'$ref':'#/$defs/missing','type':'string'}}})
+    write(c,case); work2=root/'invalid-work';out2=root/'invalid-output'
+    proc=compile_cli(work2,out2)
+    assert proc.returncode==0,proc.stderr+proc.stdout
+    partial=read(out2/'result.json')
+    assert partial['status']=='partial' and partial==read(work2/'initial_draft.json')
+    assert (out2/'report.md').is_file() and not read(work2/'audit_report.json')['valid']
+    errors=read(work2/'audit_report.json')['errors']
+    assert any(e['path']=='$.unavailable' and e['error']=='pattern' for e in errors)
+    assert any(e['path']=='$.broken_ref' and 'reference' in e['error'] for e in errors)
+    before=(out2/'result.json').read_bytes()
+    try:WorkspaceSDK(work2,out2,c).save_result(partial)
+    except SystemExit as exc:assert exc.code==1
+    else:raise AssertionError('Invalid checkpoint update accepted')
+    assert (out2/'result.json').read_bytes()==before
+    write(work2/'reviews.json',{'contract_overrides':{'status':'invalid'}})
+    apply_script=Path(__file__).with_name('tracer_sdk.py')
+    rejected=subprocess.run([sys.executable,'-I','-X','utf8',str(apply_script),'apply','--case',str(c),'--work',str(work2),'--output',str(out2)],capture_output=True,text=True,encoding='utf-8')
+    assert rejected.returncode==1 and (out2/'result.json').read_bytes()==before
+    assert not (work2/'applied_reviews.json').exists()
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         root=Path(tmp);inp=root/"input";work=root/"work";out=root/"output";inp.mkdir()
+        v4_regression(root)
+        release_regression(root)
         def paper(key,title,year,authors=("Ada Sample","Bo Example"),**extra):
             return {"id":key,"title":title,"year":year,"authors":list(authors),**extra}
         nodes=[
@@ -100,7 +288,7 @@ def main():
             synthetic_pdf(inp/f"stress_{i}.pdf",pages)
             fixture_pages[f"stress_{i}.pdf"]=pages
         facts=extract(inp/"case.json",inp/"task.md",inp,work,out)
-        assert read(out/"result.json")["status"]=="partial"
+        assert not (out/'result.json').exists()  # extraction alone never publishes an incomplete shell
         assert len(facts["pdf_digest"])==9 and facts["pdf_label_discrepancies"]
         real_pdf=next(d for d in facts["pdf_digest"] if d["file"]=="wrong_label.pdf")
         if real_pdf["method"]!="pdf-info":
@@ -118,6 +306,7 @@ def main():
         with patch.object(Loader,"pdf",fixture_pdf):
             facts=extract(inp/"case.json",inp/"task.md",inp,work,out)
         evidence=run(work,out)
+        assert read(work/'audit_report.json')['valid'],read(work/'audit_report.json')
         assert all(d["abstract"] for d in facts["pdf_digest"])
         assert sum((work/d["text_file"]).stat().st_size for d in facts["pdf_digest"])>300000
         assert len(facts["pdf_digest"])==9

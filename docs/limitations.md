@@ -1,9 +1,21 @@
 # Limitations
 
-Offline reference coverage is limited to the supplied records. Missing incoming data cannot establish a true global citation count. Structural similarity, role hypotheses and version heuristics require scientific judgment. Exact identifiers can be inconsistent across sources; conflicts are retained for review.
+## Offline evidence
 
-PDF extraction depends on available optional readers and document quality. OCR is bounded to two pages. Without extractors the Info fallback can only supply literal metadata. Reference headings, column orders, author parsing and year/title matches are heuristic; unresolved references are disclosed. A discrepancy alert can indicate a metadata mismatch or ambiguous label rather than an established error. Page locators depend on available page counts and text extraction.
+Coverage is relative to retained snapshots and PDFs. A paper without incoming edges here may have citations elsewhere. Missing organizer import records mean unknown. Only explicit records establish import status. Co-citation, coupling and topical similarity are structural signals. Scientific roles require review of actual methods and results.
 
-The validator handles the supplied common JSON Schema assertions and local references. An early partial skeleton cannot satisfy a contract that requires evidence or successful completion before scanning; unresolved required fields are completed by the agent. The audit checks structured identifiers, edges, paths, anchors, and recognizable overclaims; it cannot establish the truth of arbitrary free-text scientific interpretations or every possible custom semantic convention. It does not access external databases or reparse PDFs. The agent must state uncertainty.
+## Identity and bibliography
 
-The public development benchmark measures fixed snapshot-relative structural discovery. It cannot predict hidden-case performance or official evaluation scores.
+Three-state resolution merges global identifiers and compatible versions, separates conflicting publications and records borderline matches. Titled DOI-less references retain their citations when identity is unresolved. Author/year/title parsing and version markers may miss nonstandard formats, homonyms or translations. Notices remain separate works. PDF/metadata discrepancy alerts require inspection.
+
+## PDF and diagram fallbacks
+
+PDF extraction depends on reader availability, fonts, layout and scanning. OCR is time-bounded and Info fallback supplies metadata. Column order, bibliography boundaries and citation context may be incomplete. PDF text is capped at 250,000 characters. Read actual pages alongside JSON previews. Rendering depends on optional packages. An unrendered SVG stays in work unless requested, and PDF export may be unavailable.
+
+## Contracts and audit
+
+The validator implements common JSON Schema assertions and local references. Unfamiliar constraints or missing evidence can prevent automatic satisfaction. Step 1 publishes a best-effort checkpoint with exact audit errors for repair before submission. Subsequent SDK updates require a passing audit and preserve the previous result on rejection.
+
+The auditor checks grounded IDs, citation orientation, hop continuity, anchors, import claims and recognizable overclaim patterns. Generic forward/backward labels allow both traversal conventions. Explicit edge orientation remains strict. Uncertain non-page locators produce warnings. Free-text scientific assertions require verification against available evidence.
+
+Public development metrics describe fixed snapshot-relative structural discovery. Hidden-case performance and official scores require the official evaluation.

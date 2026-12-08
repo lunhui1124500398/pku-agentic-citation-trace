@@ -5,7 +5,7 @@ sys.dont_write_bytecode = True
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from collections import defaultdict, deque
-import argparse, json, re
+import argparse, json, re, math, shutil, subprocess, html
 from extract_fact_pack import DOI, doi, tokens, jaccard, authors, fingerprint, bounded_markdown
 from contract_tools import read, write
 
@@ -62,6 +62,16 @@ def seed_ids(graph,case,config,task=""):
         if len(hits)==1:
             if hits[0] not in seeds:seeds.append(hits[0])
         else:unresolved.append({"requested":v,"matches":hits,"reason":"ambiguous" if hits else "not found"})
+    if not q:
+        scope=json.dumps({k:v for k,v in case.items() if k not in ('output_contract','reference_graph','citation_graph','records','sources','papers')},ensure_ascii=False)+' '+task
+        focal=[d for d in graph.get('pdf_digest',[]) if Path(d['file']).name in scope and d.get('owner')]
+        if len(focal)==1:seeds=[focal[0]['owner']];unresolved.append({'requested':focal[0]['file'],'matches':seeds,'reason':'single focal PDF hypothesis; verify'})
+        elif len(focal)>1:unresolved.append({'requested':'local PDFs','matches':[d['owner'] for d in focal],'reason':'ambiguous focal PDF'})
+        else:
+            ds={doi(x.group()) for x in DOI.finditer(scope)}
+            if len(ds)==1 and re.search(r'query|focal|target',scope,re.I):
+                found=[k for k,n in graph['nodes'].items() if next(iter(ds)) in n['aliases']]
+                if len(found)==1:seeds=found;unresolved.append({'requested':next(iter(ds)),'matches':found,'reason':'focal DOI hypothesis; verify'})
     return seeds,unresolved
 
 def analyze(graph,seeds,c):
@@ -73,44 +83,49 @@ def analyze(graph,seeds,c):
         adj[a].append((b,e,"forward_edge"));adj[b].append((a,e,"reverse_edge"))
     terms=tokens(c.get("focus_terms","") if isinstance(c.get("focus_terms",""),str) else " ".join(c["focus_terms"]))
     def text(n):return tokens((n.get("title") or "")+" "+(n.get("abstract") or ""))
-    def sim(k,s):return jaccard(text(nodes[k]),terms or text(nodes[s]))
+    texts={k:text(n) for k,n in nodes.items()}; df=defaultdict(int)
+    for ts in texts.values():
+        for t in ts:df[t]+=1
+    def sim(k,s):
+        a,b=texts[k],texts[s]|terms
+        return sum(math.log(1+(len(nodes)+1)/(df[t]+1)) for t in a&b)/max(1,sum(math.log(1+(len(nodes)+1)/(df[t]+1)) for t in a|b))
     traces=[]; depth={}; direct=set(); roles=defaultdict(set); directions=defaultdict(set)
     for s in seeds:
         direct|=out[s]|inc[s]
         for direction,adjset in (("backward",out),("forward",inc)):
             visited={s};front={s};layers=[];reason="max_hops"
-            for hop in range(1,int(c["max_hops"])+1):
+            for hop in range(1,max(1,min(4,int(c["max_hops"])))+1):
                 all_new={n for k in front for n in adjset[k]}-visited
                 ordered=sorted(all_new,key=lambda k:(-sim(k,s),k))
                 accepted=[k for k in ordered if hop==1 or sim(k,s)>=c["branch_similarity"] or not nodes[k].get("title")]
-                accepted=accepted[:c["max_nodes_per_layer"]]
-                layers.append({"hop":hop,"seen":len(all_new),"accepted":accepted,"pruned":[k for k in ordered if k not in accepted],"accepted_ratio":len(accepted)/len(all_new) if all_new else 0})
-                for k in accepted:
+                deprioritized=[k for k in ordered if k not in accepted or not nodes[k].get('title')]
+                layers.append({"hop":hop,"seen":len(all_new),"accepted":ordered,"core_accepted":[k for k in ordered if k not in deprioritized],"low_signal_deprioritized":deprioritized,"accepted_ratio":len(accepted)/len(all_new) if all_new else 0})
+                for k in ordered:
                     depth[k]=min(depth.get(k,999),hop)
                     directions[k].add(direction)
-                    if direction=="backward":roles[k].add("Foundational" if hop>1 or len(inc[k])>=2 else "Reference")
-                    else:roles[k].add("Direct extension candidate" if hop==1 else "Frontier candidate")
+                    if direction=="backward":roles[k].add("Foundational candidate" if hop>1 or len(inc[k])>=2 else "Method/Data reference candidate")
+                    else:roles[k].add("Direct citing follow-up" if hop==1 else "Multi-hop frontier candidate")
                 if not all_new:reason="local_graph_boundary";break
-                if not accepted or len(accepted)/len(all_new)<c["min_new_ratio"]:reason="low_relevant_yield";break
-                visited.update(all_new);front=set(accepted)
+                visited.update(all_new);front=all_new
             traces.append({"seed":s,"direction":direction,"layers":layers,"stop_reason":reason,"scope":"retained offline graph only"})
     # Mixed path BFS; shortest, tie-break more corroborated edges then lexical IDs.
-    paths={}
+    paths={}; directed_paths=[]; mixed_paths=[]
     for s in seeds:
-        q=deque([s]); prev={s:None}
-        while q:
-            k=q.popleft()
-            for n,e,orient in sorted(adj[k],key=lambda x:(-len(x[1]["evidence"]),x[0])):
-                if n in prev:continue
-                prev[n]=(k,e,orient);q.append(n)
-        for target in prev:
-            if target==s:continue
-            p=[];k=target
-            while prev[k]:
-                a,e,o=prev[k]
-                p.append({"from":a,"to":k,"traversal":o,"source":e["source"],"target":e["target"],"relation":"cites","evidence":e["evidence"],"contexts":e["contexts"]});k=a
-            p.reverse()
-            if target not in paths or len(p)<len(paths[target]["hops"]):paths[target]={"seed":s,"target":target,"hops":p,"length":len(p)}
+        for direction,orient_filter in (("mixed",None),("backward","forward_edge"),("forward","reverse_edge")):
+            q=deque([(s,[])]); visited={s}
+            while q:
+                k,p=q.popleft()
+                if len(p)>=max(1,min(4,int(c['max_hops']))):continue
+                for n,e,o in sorted(adj[k],key=lambda x:(-len(x[1]["evidence"]),x[0])):
+                    if n in visited or orient_filter and o!=orient_filter:continue
+                    visited.add(n)
+                    route=p+[{"from":k,"to":n,"traversal":o,"source":e["source"],"target":e["target"],"relation":"cites","evidence":e["evidence"],"contexts":e["contexts"]}]
+                    item={"seed":s,"target":n,"hops":route,"length":len(route),"direction":direction}
+                    q.append((n,route))
+                    if direction!='mixed':directed_paths.append(item)
+                    else:
+                        mixed_paths.append(item)
+                        if n not in paths or len(route)<paths[n]['length']:paths[n]=item
     bridge_ids={h["to"] for p in paths.values() for h in p["hops"][:-1]}
     candidates=[]
     imported=graph["local_import_state"]
@@ -127,23 +142,78 @@ def analyze(graph,seeds,c):
         best=max(signals,key=lambda x:x["co_citation_count"]+x["coupling_count"]+x["term_similarity"],default={})
         if not best and k not in pdf_owners:continue
         if not best:best={"co_citation_jaccard":0,"coupling_jaccard":0,"term_similarity":0,"co_citation_count":0,"coupling_count":0,"shared_author_surnames":[],"shared_institutions":[]}
-        score=c["co_citation_weight"]*best["co_citation_jaccard"]+c["coupling_weight"]*best["coupling_jaccard"]+c["term_weight"]*best["term_similarity"]+0.08*bool(best["shared_author_surnames"])+0.05*bool(best["shared_institutions"])
-        if k in depth:score+=0.5/depth[k]
-        if k not in depth and k not in pdf_owners and k not in paths and not (best["co_citation_count"] or best["coupling_count"] or best["term_similarity"]>=c["parallel_similarity"] or best["shared_author_surnames"] or best["shared_institutions"]):continue
-        if k not in direct and (best["co_citation_count"] or best["coupling_count"] or best["term_similarity"]>=c["parallel_similarity"]):roles[k].add("Parallel")
-        if inc[k] and out[k] and k in bridge_ids:roles[k].add("Bridge")
+        P={1:1,2:.6,3:.36,4:.22}.get(depth.get(k),.25 if k in paths else 0)
+        T=best['term_similarity']; G=(best['co_citation_jaccard']+best['coupling_jaccard'])/2
+        C=.5*bool(k in pdf_owners or n['title'] and (n['authors'] or n['abstract'] or n['year']))+.3*any(h['contexts'] for h in paths.get(k,{}).get('hops',[]))+.2*(len({a['file'] for a in n['sources']})>=2)
+        score=max(0,.35*P+.25*T+.20*G+.20*C-(.25 if not n['title'] else 0))
+        if k not in depth and k not in pdf_owners and not (best["co_citation_count"] or best["coupling_count"] or T>=c.get('parallel_similarity',.22) and (best['shared_author_surnames'] or best['shared_institutions'])):continue
+        if k not in direct and (best["co_citation_count"] or best["coupling_count"]):roles[k].add("Co-cited/Coupled parallel candidate")
+        if inc[k] and out[k] and k in bridge_ids:roles[k].add("Bridge candidate")
         seedyears=[nodes[s]["year"] for s in seeds if nodes[s]["year"]]
         if k in direct and any(k in inc[s] for s in seeds) and n["year"] and seedyears and n["year"]>=min(seedyears):roles[k].add("Recent frontier candidate")
-        if not roles[k]:roles[k].add("Related candidate")
+        if not roles[k]:roles[k].add("Local PDF candidate" if k in pdf_owners else "Related candidate")
         candidates.append({"id":k,"title":n["title"],"year":n["year"],"score":round(score,5),"signals":signals,"roles":sorted(roles[k]),"hop":depth.get(k),"path_length":paths[k]["length"] if k in paths else None,"direction":"both" if len(directions[k])==2 else next(iter(directions[k]),"mixed" if k in paths else "parallel"),"direct_citation":k in direct,"import_status":imported[k]["status"],"warnings":n["warnings"]})
-    candidates.sort(key=lambda x:(bool(x["warnings"]),-x["score"],x["id"]))
+    candidates.sort(key=lambda x:(bool(x["warnings"]),not bool(x['title']),-x["score"],x["id"]))
     for i,n in enumerate(candidates,1):n["rank"]=i;n["short_id"]=f"C{i}"
-    return {"seeds":[{"id":s,"title":nodes[s]["title"],"short_id":f"S{i}"} for i,s in enumerate(seeds,1)],"ambiguous_connections":graph["ambiguous_edges"],"candidates":candidates,"traces":traces,"paths":list(paths.values()),"roles":{k:sorted(v) for k,v in roles.items()},"network_summary":{"nodes":len(nodes),"directed_edges":sum(e["relation"]=="cites" for e in graph["edges"]),"ambiguous_edges":len(graph["ambiguous_edges"]),"seed_count":len(seeds),"candidate_count":len(candidates),"coverage":"local retained graph only; absence is not proof of no citations"}}
+    return {"seeds":[{"id":s,"title":nodes[s]["title"],"short_id":f"S{i}"} for i,s in enumerate(seeds,1)],"ambiguous_connections":graph["ambiguous_edges"],"candidates":candidates,"traces":traces,"paths":mixed_paths,"directed_paths":directed_paths,"roles":{k:sorted(v) for k,v in roles.items()},"network_summary":{"nodes":len(nodes),"directed_edges":sum(e["relation"]=="cites" for e in graph["edges"]),"ambiguous_edges":len(graph["ambiguous_edges"]),"seed_count":len(seeds),"candidate_count":len(candidates),"coverage":"local retained graph only; absence is not proof of no citations"}}
 
-def run(work, output, config_path=None):
+def render_lineage(graph,evidence,work,output,explicit_svg=False):
+    rows=(evidence['seeds']+evidence['candidates'])[:24]; groups=defaultdict(list)
+    for row in rows:
+        direction=row.get('direction','seed');groups[{'both':'forward','mixed':'parallel'}.get(direction,direction)].append(row)
+    pos={}; labels={}; width=1050; height=max(350,90*max((len(v) for v in groups.values()),default=0)+160+65*len(groups['parallel']))
+    for group,items in groups.items():
+        x={'backward':180,'seed':525,'forward':870,'both':870,'mixed':525,'parallel':525}.get(group,525)
+        for i,row in enumerate(items):
+            y=80+i*65 if group not in ('mixed','parallel') else height-55-i*60
+            pos[row['id']]=(x,y); labels[row['id']]=row['short_id']+' '+(row.get('title') or row['id'])[:35]
+    links=[(e['source'],e['target']) for e in graph['edges'] if e['source'] in pos and e['target'] in pos]
+    parallel=[(s['seed'],r['id']) for r in groups['parallel'] for s in r['signals'] if s['seed'] in pos and (s['co_citation_count'] or s['coupling_count'])]
+    svg=[f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}"><rect width="100%" height="100%" fill="white"/><defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8Z" fill="#456"/></marker></defs>', '<text x="525" y="22" text-anchor="middle" font-size="16">Origins | Seeds | Citing follow-ups — arrows: citing to cited</text>']
+    for a,b in links:
+        x,y=pos[a];u,v=pos[b];norm=max(1,math.hypot(u-x,v-y)); dx=(u-x)/norm;dy=(v-y)/norm
+        svg.append(f'<line x1="{x+dx*135}" y1="{y+dy*23}" x2="{u-dx*135}" y2="{v-dy*23}" stroke="#456" stroke-width="1.5" marker-end="url(#arrow)"/>')
+    for a,b in parallel:
+        x,y=pos[a];u,v=pos[b];svg.append(f'<line x1="{x}" y1="{y}" x2="{u}" y2="{v}" stroke="#888" stroke-dasharray="6 4"/>')
+    svg.append('<text x="525" y="43" text-anchor="middle" font-size="12">Dashed: co-citation or bibliographic coupling (not a citation)</text>')
+    for k,(x,y) in pos.items():svg.append(f'<rect x="{x-140}" y="{y-22}" width="280" height="44" rx="6" fill="#e8f2f6" stroke="#456"/><text x="{x}" y="{y+5}" text-anchor="middle" font-family="sans-serif" font-size="11">{html.escape(labels[k])}</text>')
+    svg.append('</svg>'); source=work/'citation_lineage.svg';source.write_text('\n'.join(svg),encoding='utf-8',newline='\n')
+    preview=False
+    try:
+        import cairosvg
+        cairosvg.svg2png(url=str(source),write_to=str(output/'citation_lineage.png'));preview=True
+        cairosvg.svg2pdf(url=str(source),write_to=str(output/'citation_lineage.pdf'))
+    except Exception:
+        if shutil.which('rsvg-convert'):
+            try:
+                subprocess.run(['rsvg-convert','-o',str(output/'citation_lineage.png'),str(source)],check=True,capture_output=True,timeout=15);preview=True
+                subprocess.run(['rsvg-convert','-f','pdf','-o',str(output/'citation_lineage.pdf'),str(source)],check=True,capture_output=True,timeout=15)
+            except (OSError,subprocess.SubprocessError):pass
+    if not preview:
+        try:
+            import matplotlib
+            matplotlib.use('Agg')
+            import matplotlib.pyplot as plt
+            fig,ax=plt.subplots(figsize=(width/100,height/100));ax.set_xlim(0,width);ax.set_ylim(height,0);ax.axis('off')
+            for a,b in links:ax.annotate('',xy=pos[b],xytext=pos[a],arrowprops={'arrowstyle':'->','color':'#456','shrinkA':23,'shrinkB':23})
+            for a,b in parallel:ax.plot([pos[a][0],pos[b][0]],[pos[a][1],pos[b][1]],'--',color='#888')
+            for k,(x,y) in pos.items():ax.text(x,y,labels[k],ha='center',va='center',fontsize=8,bbox={'boxstyle':'round','fc':'#e8f2f6','ec':'#456'})
+            ax.set_title('Offline lineage: citing to cited');fig.savefig(output/'citation_lineage.png',dpi=120);preview=True;fig.savefig(output/'citation_lineage.pdf');plt.close(fig)
+        except Exception:pass
+    if preview or explicit_svg:shutil.copyfile(source,output/'citation_lineage.svg')
+
+def preferred_paths(evidence):
+    paths={}
+    for path in sorted(evidence["directed_paths"]+evidence["paths"],key=lambda p:(p.get("direction")=="mixed",p["length"])):
+        paths.setdefault(path["target"],path)
+    return paths
+
+def run(work, output, config_path=None, case=None, input_root=None):
     graph=read(work/"facts.json")
     if graph is None:raise ValueError("Missing facts.json; run extraction first")
+    if case is None:case=read(work/'case_contract.json') or read('/input/case.json')
     config=read(Path(__file__).resolve().parent.parent/"config/defaults.json",{})
+    config.update({k:case[k] for k in ('max_hops','focus_terms') if case and k in case})
     config.update(read(config_path or work/"trace_config.json",{}) or {})
     if config.get("seeds") or config.get("seed_ids"):
         seeds,unresolved=seed_ids(graph,{},config)
@@ -153,15 +223,17 @@ def run(work, output, config_path=None):
     evidence["unresolved_seeds"]=unresolved
     write(work/"citation_evidence.json",evidence)
     write(output/"citation_edges.json",graph["edges"])
-    paths={p["target"]:p for p in evidence["paths"]}
+    paths=preferred_paths(evidence)
     names={x["id"]:x["short_id"] for x in evidence["seeds"]+evidence["candidates"]}
     lines=["# Citation graph brief","Review EVERY core paper and local PDF. Use the actual methods, results and citation contexts. Structural roles are hypotheses.",
-           "Load facts.json and citation_evidence.json in build_result.py and write the exact case output contract directly.",
+           "Use tracer_sdk.py to enrich the already published draft.",
            f"Unresolved seeds: {unresolved}","## Seeds"]
     for s in evidence["seeds"]:
         n=graph["nodes"][s["id"]]
         links=[p["text_file"] for p in graph["pdf_digest"] if p["owner"]==s["id"]]
         lines.append(f"- {s['short_id']} {s['id']} {n['title']} | versions: {[v['doi'] for v in n['versions'] if v['doi']]} | {links}")
+    lines+=['## Label vs PDF Discrepancies']+[f"- {d['file']} vs {d['metadata_file']}: {', '.join(d['fields'])}" for d in graph['pdf_label_discrepancies']]
+    lines+=['## ALL local PDF works']+[f"- {names.get(d['owner'],'?')} {d['title'][:90]} | {d['text_file']}" for d in graph['pdf_digest']]
     lines.append("## Candidates (all ranked candidates in citation_evidence.json)")
     # Prioritize core PDF and named papers in the brief; rank remains unchanged.
     owners={p["owner"] for p in graph["pdf_digest"]}
@@ -172,11 +244,11 @@ def run(work, output, config_path=None):
         path=paths.get(c["id"],{})
         hops=path.get("hops",[])
         route="".join((" -> " if h["traversal"]=="forward_edge" else " <- ")+names.get(h["to"],h["to"]) for h in hops)
-        quote=next((a["excerpt"] for h in hops for a in h["contexts"] if a.get("excerpt")),"")
+        quote=next((a.get('cue','unclassified')+': '+a["excerpt"] for h in hops for a in h["contexts"] if a.get("excerpt")),"")
         links=[p["text_file"] for p in graph["pdf_digest"] if p["owner"]==c["id"]]
         node=graph["nodes"][c["id"]]
         rows.append(f"- {c['short_id']} {(c['title'] or c['id'])[:100]} | {c['direction']} h={c['hop']} | {', '.join(c['roles'])} | co={max((s['co_citation_count'] for s in c['signals']),default=0)} coupling={max((s['coupling_count'] for s in c['signals']),default=0)} | {names.get(path.get('seed'),'')}{route} | import={c['import_status']} | flags={c['warnings']} conflicts={list(node['conflicts'])} | {links} | {quote[:180]}")
-    lines.append(f"Clusters: {len(graph['identity_clusters'])}; ambiguous connections: {len(graph['ambiguous_edges'])}. Do not use ambiguous links as directed citations.")
+    lines.append(f"Clusters: {len(graph['identity_clusters'])}; ambiguous identities: {len(graph.get('ambiguous_identity_pairs',[]))}; unresolved references: {len(graph.get('unresolved_references',[]))}; ambiguous connections: {len(graph['ambiguous_edges'])}.")
     for trace in evidence["traces"]:
         lines.append(f"- {trace['seed']} {trace['direction']}: {trace['stop_reason']}, accepted by hop {[len(x['accepted']) for x in trace['layers']]}")
     # Preserve a visible row for every selected core work under the brief budget.
@@ -188,6 +260,10 @@ def run(work, output, config_path=None):
         text=row.encode("utf-8")
         clipped.append(row if len(text)<=room else text[:max(0,room-4)].decode("utf-8","ignore")+" ...")
     bounded_markdown(work/"citation_brief.md",header+clipped+tail)
+    if case is not None:
+        from contract_tools import publish_draft
+        publish_draft(case,graph,evidence,work,output,input_root=input_root)
+    if config.get('render_lineage') or case and ('diagram' in str(case).lower() or 'lineage.svg' in str(case).lower()):render_lineage(graph,evidence,work,output,'lineage.svg' in str(case).lower())
     return evidence
 
 def main():

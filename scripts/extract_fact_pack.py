@@ -8,11 +8,26 @@ import argparse, csv, hashlib, json, re, shutil, subprocess, time, tempfile
 from contract_tools import read, write, contract, make_partial_skeleton, describe_contract
 from pathlib import Path
 import xml.etree.ElementTree as ET
+import unicodedata
+from itertools import combinations
+
+def fingerprint(s):
+    return " ".join(re.findall(r"[^\W_]+",unicodedata.normalize("NFKC",s or "").casefold()))
+def tokens(s): return set(fingerprint(s).split())
+STOP={"the","of","a","an","in","and","for","to","with","on","by","from","using"}
+def jaccard(a,b): return len(a&b)/len(a|b) if a|b else 0.
 
 DOI=re.compile(r'10\.\d{4,9}/[^\s<>"\]\[{}]+',re.I)
 def doi(value):
     m=DOI.search(str(value or ""))
-    return m.group(0).rstrip(".,;:)").lower() if m else ""
+    if not m:return ""
+    value=m.group(0).rstrip(".,;:)").lower()
+    for duplicate in re.finditer(r'10\.\d{4,9}/',value[1:]):
+        index=duplicate.start()+1
+        prefix=value[:index].rstrip('.,;:')
+        if value[index:]==prefix or value[index:].startswith(prefix+'.'+prefix):
+            return prefix
+    return value
 def one(x):
     if isinstance(x,list): return one(x[0]) if x else ""
     if isinstance(x,dict): return str(x.get("name",x.get("display_name",x.get("value",""))))
@@ -24,7 +39,58 @@ def get(d,*keys):
 def pointer(p,k):
     return p+"/"+str(k).replace("~","~0").replace("/","~1")
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()[:18]
+def bib_records(text):
+    # Brace/quote-aware fields, including nested protected capitalization.
+    def field(s,i):
+        if i>=len(s):return '',i
+        start=i; opening=s[i]
+        if opening not in '{"':
+            end=re.search(r'[,}]',s[i:]);j=i+end.start() if end else len(s);return s[i:j].strip(),j
+        close='}' if opening=='{' else '"'; depth=1;i+=1
+        while i<len(s) and depth:
+            if s[i]=='\\':i+=2;continue
+            if opening=='{' and s[i]=='{':depth+=1
+            if s[i]==close:depth-=1
+            i+=1
+        return s[start+1:i-1].replace('{','').replace('}',''),i
+    for m in re.finditer(r'@\w+\s*[{(]\s*([^,]+),',text):
+        obj={'id':m.group(1).strip()}; i=m.end()
+        while i<len(text):
+            f=re.match(r'\s*,?\s*(\w+)\s*=\s*',text[i:])
+            if not f:break
+            key=f.group(1).lower(); value,i=field(text,i+f.end());obj[key]=value
+        yield obj
+def parse_unstructured_ref(text):
+    text=" ".join(str(text or "").split())
+    text=re.sub(r"^\s*(?:\[\d+\]|\d+[.)])\s*","",text)
+    result={"doi":doi(text)}
+    for key,pat in (("arxiv",r"arxiv:\s*(\d{4}\.\d{4,5}(?:v\d+)?)"),("pmid",r"PMID[:\s]+(\d+)"),("pmcid",r"\b(PMC\d+)\b")):
+        m=re.search(pat,text,re.I)
+        if m:result[key]=m.group(1)
+    author=re.match(r"([A-Z][\w'-]+)(?:\s*,|\s+[A-Z]\b|\s+et al\.|\s*\()",text)
+    if author:result["authors"]=[author.group(1)]
+    # Publication years in parentheses or at the end outrank page numbers.
+    year=re.search(r'\(\s*((?:19|20)\d{2})[a-z]?\s*\)',text)
+    if not year:
+        year=re.search(r'^.{0,100}?\b((?:19|20)\d{2})[a-z]?\s*[.,:]\s+(?=[A-Z])',text) if author else None
+    if not year:
+        year=re.search(r'(?<![\d\-\u2013\u2014])\b((?:19|20)\d{2})[a-z]?\s*[.)]?\s*$',text)
+    if not year:year=re.search(r'\b((?:19|20)\d{2})\b',text)
+    if year:result["year"]=int(year.group(1))
+    tail=text
+    if year and year.start()<100 and len(tokens(text[:year.start()]))<=10 and text[year.end():].strip(").,;: ") and re.search(r'\b(?:19|20)\d{2}[a-z]?\s*\)?[.,:;]',text):
+        tail=text[year.end():].lstrip(").,;: ")
+    elif author:
+        tail=re.sub(r"^.*?\.[ ]+(?=[A-Z][a-z]{2,})","",text,count=1)
+    tail=re.split(r"\.\s+(?=[A-Z]|https?://)|\s+10\.\d{4,9}/|\s+\d+\s*[,:(]",tail,maxsplit=1)[0].strip(" .,:;")
+    if len(tokens(tail)-STOP)>=3 and (year or author):result.update(title=tail,title_from_reference=True)
+    return result
 def metadata(d):
+    ref=one(get(d,"unstructured","reference_text","raw_reference","citation_text"))
+    parsed=parse_unstructured_ref(ref) if ref else {}
+    d={**parsed,**{k:v for k,v in d.items() if v not in (None,"",[],{})}}
+    if get(d,"article-title","articleTitle","article_title") and parsed.get("title"):
+        d["title"]=get(d,"article-title","articleTitle","article_title");d["title_from_reference"]=False
     ext=d.get("externalIds",{}) or {}
     ids=d.get("ids",d.get("identifiers",{})) or {}
     if not isinstance(ext,dict): ext={}
@@ -64,11 +130,16 @@ def metadata(d):
     if raw and str(d.get("source","")).upper()=="PMC": ident["pmcid"]=raw.lower()
     if re.fullmatch(r"W\d+",raw.split("/")[-1],re.I): ident["openalex"]=raw.split("/")[-1].lower()
     if raw and not di: di=doi(raw)
+    if di.startswith('10.48550/arxiv.'):
+        ident.setdefault('arxiv',re.sub(r'v\d+$','',di.split('10.48550/arxiv.',1)[1]))
+    if raw and re.match(r'^arxiv:',raw,re.I):
+        ident.setdefault('arxiv',re.sub(r'v\d+$','',raw.split(':',1)[1].lower()))
     if not raw and not title and not di and not ident and isinstance(d.get("articleId"),str):raw=d["articleId"]
     return {"doi":di,"title":title,"authors":authors,"institutions":sorted(set(institutions)),
             "year":int(ym.group()) if ym else None,"identifiers":ident,"raw_id":raw,
             "venue":one(get(d,"container-title","journalTitle","journal","venue")),
-            "type":one(get(d,"type","publication_type","pubType","genre")),
+            "type":"preprint" if str(d.get("source","")).upper()=="PPR" else one(get(d,"type","publication_type","pubType","genre")),
+            "title_from_reference":bool(d.get("title_from_reference")),
             "abstract":one(get(d,"abstract","abstractText","description"))[:2500],
             "reference_text":one(get(d,"unstructured","reference_text","raw_reference","citation_text"))[:500],
             "citation_count":next((d[k] for k in ("is-referenced-by-count","citedByCount","cited_by_count","citationCount") if k in d and d[k] is not None),None),
@@ -94,7 +165,7 @@ class Loader:
         if not allow_stub and not (m["doi"] or m["title"] or m["identifiers"]): return None
         n="raw:"+digest(a["file"]+"#"+a["locator"]+"|"+str(m))
         if n not in self.nodes:
-            m.update(id=n,sources=[a],pdf_file=one(get(obj,"pdf_file","pdf_path","file_path","filename")),label=one(get(obj,"domain","topic","domain_label","label"))); self.nodes[n]=m
+            m.update(id=n,sources=[a],namespace=a["file"],reference_mention=bool(m['reference_text'] or re.search(r'/(?:reference|references|referenceList|referenced_works|citations|citationList)/',a['locator'],re.I)),import_mention=bool(re.search(r'import|library|local_state',a['file'],re.I) and any(k in obj for k in ('import_status','imported','already_imported','local_status'))),pdf_file=one(get(obj,"pdf_file","pdf_path","file_path","filename")),label=one(get(obj,"domain","topic","domain_label","label"))); self.nodes[n]=m
             for token in [m["raw_id"],m["doi"],*m["identifiers"].values()]:
                 if token: self.alias.setdefault(str(token).lower(),[]).append(n)
         return n
@@ -110,15 +181,6 @@ class Loader:
             return self.node(x,a)
         if isinstance(x,(str,int)):
             key=str(x).lower()
-            found=self.alias.get(key) or self.alias.get(doi(key))
-            if found:
-                same=[n for n in found if self.nodes[n]["sources"][0]["file"]==a["file"]]
-                choices=same or found
-                ds={self.nodes[n]["doi"] for n in choices if self.nodes[n]["doi"]}
-                if len(ds)>1 and not doi(key):
-                    self.issues.append({"file":a["file"],"issue":"ambiguous endpoint identifier: "+key})
-                    return None
-                return choices[0]
             return self.node(str(x),a)
     def walk(self,d,file,p="",owner=None):
         if isinstance(d,list):
@@ -256,27 +318,49 @@ class Loader:
             return r.stdout.decode("utf-8","replace").split("\f") if r.returncode==0 else []
         def pymupdf():
             import fitz
-            with fitz.open(path) as doc:return [p.get_text() for p in doc]
+            def page_text(p):
+                blocks=[b for b in p.get_text('blocks') if len(b)>6 and b[6]==0]
+                mid=p.rect.width/2; left=[b for b in blocks if b[2]<=mid+10];right=[b for b in blocks if b[0]>=mid-10]
+                if len(left)>=2 and len(right)>=2:
+                    full=[b for b in blocks if b not in left and b not in right]; ordered=[]; remaining=left+right
+                    for b in sorted(full,key=lambda b:b[1]):
+                        band=[x for x in remaining if x[1]<b[1]];ordered+=sorted(band,key=lambda x:(x in right,x[1]));remaining=[x for x in remaining if x not in band];ordered.append(b)
+                    ordered+=sorted(remaining,key=lambda x:(x in right,x[1]))
+                    return '\n'.join(b[4] for b in ordered)
+                return p.get_text(sort=True)
+            with fitz.open(path) as doc:return [page_text(p) for p in doc]
         def pypdf():
             from pypdf import PdfReader
             return [p.extract_text() or "" for p in PdfReader(path).pages]
-        for method,extract in (("pdftotext",poppler),("fitz",pymupdf),("pypdf",pypdf),("pdftotext-layout",lambda:poppler(True))):
+        def quality(ps):return sum(len(p.strip())-15*(p.count('\ufffd')+p.count('\x00'))-5*len(re.findall(r'\(cid:\d+\)',p)) for p in ps)
+        choices=[]
+        for technique,extract in (("pdftotext",poppler),("fitz",pymupdf),("pypdf",pypdf),("pdftotext-layout",lambda:poppler(True))):
             try:
-                pages=extract()
-                if sum(len(p.strip()) for p in pages)>=80:break
+                ps=extract()
+                if ps:choices.append((quality(ps),technique,ps))
+                if quality(ps)>=80 and sum(p.count('\ufffd') for p in ps)<max(1,quality(ps)*.002) and technique in ('pdftotext','fitz'):break
             except Exception:pass
-        else:
+        if choices:_,method,pages=max(choices,key=lambda x:x[0])
+        while pages and not pages[-1].strip() and method.startswith('pdftotext'):pages.pop()
+        if not pages or any(len(p.strip())<80 for p in pages):
+            if not pages:
+                counts=re.findall(rb'/Count\s+(\d+)',path.read_bytes())
+                if counts:pages=['']*min(max(map(int,counts)),1000)
             if shutil.which("pdftoppm") and shutil.which("tesseract"):
                 try:
                     started=time.monotonic()
                     with tempfile.TemporaryDirectory() as tmp:
-                        prefix=Path(tmp)/"page"
-                        subprocess.run(["pdftoppm","-png","-f","1","-l","2","-r","150",str(path),str(prefix)],capture_output=True,timeout=12,check=True)
-                        pages=[subprocess.run(["tesseract",str(img),"stdout"],capture_output=True,timeout=max(0.1,20-(time.monotonic()-started)),check=True).stdout.decode("utf-8","replace") for img in sorted(Path(tmp).glob("*.png"))]
-                        method="ocr-first-two-pages"
+                        low=sorted([i for i,p in enumerate(pages) if len(p.strip())<80],key=lambda i:(i not in (0,len(pages)-1),-i))
+                        for i in low:
+                            remaining=20-(time.monotonic()-started)
+                            if remaining<1:break
+                            prefix=Path(tmp)/f'p{i}'
+                            subprocess.run(['pdftoppm','-png','-singlefile','-f',str(i+1),'-l',str(i+1),'-r','120',str(path),str(prefix)],capture_output=True,timeout=remaining,check=True)
+                            r=subprocess.run(['tesseract',str(prefix.with_suffix('.png')),'stdout'],capture_output=True,timeout=max(.1,20-(time.monotonic()-started)),check=True)
+                            ocr=r.stdout.decode('utf-8','replace')
+                            if len(ocr)>len(pages[i]):pages[i]=ocr;method=(method or 'pdf')+'+ocr'
                 except (OSError,subprocess.SubprocessError):pass
             if not any(p.strip() for p in pages):pages=[];method="pdf-info"
-        while pages and not pages[-1].strip():pages.pop()
         info={}
         if not pages:
             # Literal Info dictionary strings only; no claim of extracted body.
@@ -298,7 +382,7 @@ class Loader:
         info=info or {}; first=pages[0] if pages else "\n".join(info.get(k,"") for k in ("Title","Author","Subject","Keywords"))
         def phrase(text):return " ".join(re.findall(r"[^\W_]+",text.casefold()))
         def content(text):return set(phrase(text).split())-{"the","of","a","an","in","and","for","to","with","on","by","from","using"}
-        known=list(self.nodes.values())
+        known=[n for n in self.nodes.values() if n['type']!='pdf_full' and not n['reference_mention']]
         def title_hits(text):
             flat=" "+phrase(text)+" ";hits={}
             for n in known:
@@ -337,10 +421,6 @@ class Loader:
             if m:ids[key]=m.group(1).lower()
         if len(ds)==1:
             owner=self.node({"doi":ds[0],"id":file,"title":title,"authors":pdf_authors,"year":year,**ids},anchor)
-        elif len(hits)==1:
-            author_matches=[n for n in matched if pdf_authors and n["authors"] and surname(pdf_authors[0])==surname(n["authors"][0])]
-            owner=unique(author_matches or matched) if not pdf_authors or author_matches or not any(n["authors"] for n in matched) else None
-            if owner:self.nodes[owner]["sources"].append(anchor)
         if not owner:
             owner=self.node({"id":file,"title":title,"authors":pdf_authors,"year":year,**ids},anchor)
             self.advisory_notes.append({"file":file,"issue":"PDF owner identity unconfirmed"})
@@ -349,6 +429,7 @@ class Loader:
         abstract=" ".join(abstract_match.group(1).split())[:2500] if abstract_match else ""
         if owner:
             node=self.nodes[owner]
+            node["type"]="pdf_full"
             if abstract:node["abstract"]=abstract
             if pdf_authors and not node["authors"]:node["authors"]=pdf_authors
             if year and not node["year"]:node["year"]=year
@@ -365,6 +446,9 @@ class Loader:
             if abstract and n["abstract"] and jaccard(tokens(abstract),tokens(n["abstract"]))<0.05:differences.append("topic")
             if n.get("label") and abstract and not (tokens(n["label"]) & tokens(title+" "+abstract)):differences.append("domain_label_review")
             if differences:self.discrepancies.append({"file":file,"metadata_file":n["sources"][0]["file"],"fields":differences,"pdf_title":title,"metadata_title":n["title"],"pdf_year":year,"metadata_year":n["year"],"pdf_doi":ds[0] if len(ds)==1 else None,"metadata_doi":n["doi"]})
+        years_in_name=set(re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)',stem))
+        if year and len(years_in_name)==1 and str(year) not in years_in_name:
+            self.discrepancies.append({'file':file,'metadata_file':file,'fields':['filename_year'],'pdf_title':title,'metadata_title':stem,'pdf_year':year,'metadata_year':int(next(iter(years_in_name))),'pdf_doi':ds[0] if len(ds)==1 else None,'metadata_doi':''})
         heading=re.compile(r"^\s*(?:\d+\.?\s+)?(?:References(?: and Notes)?|Bibliography|Literature Cited|Works Cited)\b\s*[:.]?\s*(.*)$",re.I)
         stop=re.compile(r"^\s*(?:Appendix|Acknowledg(?:e)?ments|Author contributions|Supplementary information|Supporting information)\s*$",re.I)
         numbered=re.compile(r"^\s*(?:\[(\d+)\]|(\d+)[.)])\s*")
@@ -383,13 +467,17 @@ class Loader:
         joined=" ".join(x[2].strip() for x in body if x[2].strip())
         intro=re.search(r"\b(?:Introduction|Methods|Results)\b",joined,re.I)
         body_excerpt=" ".join(joined[intro.start() if intro else 0:].split())[:1200]
+        previews={}
+        for key,pattern in [('introduction',r'\bIntroduction\b'),('methods_data',r'\b(?:Materials and Methods|Methods|Data and Methods|Data)\b'),('results_discussion',r'\b(?:Results|Discussion)\b')]:
+            match_section=re.search(pattern,joined,re.I)
+            if match_section:previews[key]=' '.join(joined[match_section.start():].split())[:400]
         text_file="pdf_texts/"+digest(file)+".txt"
         target_file=self.work/text_file
         target_file.parent.mkdir(parents=True,exist_ok=True)
-        marked_text="\n".join(f"[page:{i}]\n{page}" for i,page in enumerate(pages,1))[:80000]
+        marked_text="\n".join(f"[page:{i}]\n{page}" for i,page in enumerate(pages,1))[:250000]
         target_file.write_text(marked_text,encoding="utf-8",newline="\n")
         text_hash=hashlib.sha256(" ".join(re.sub(r"\[page:\d+\]", "", marked_text).split()).encode("utf-8")).hexdigest() if pages else None
-        self.pdf_digest.append({"file":file,"owner":owner,"method":method,"title":title,"doi":ds[0] if len(ds)==1 else None,"year":year,"authors":pdf_authors,"abstract":abstract,"body_preview":body_excerpt,"page_count":len(pages),"text_file":text_file,"normalized_text_sha256":text_hash})
+        self.pdf_digest.append({"file":file,"owner":owner,"method":method,"title":title,"doi":ds[0] if len(ds)==1 else None,"year":year,"authors":pdf_authors,"abstract":abstract,"body_preview":body_excerpt if not previews else ' '.join(previews.values())[:1200],"page_count":len(pages),"text_file":text_file,"normalized_text_sha256":text_hash})
 
         if not ref_lines and pages:self.advisory_notes.append({"file":file,"issue":"reference heading not found"})
         entries=[];current=[]
@@ -424,17 +512,12 @@ class Loader:
                 if m:explicit[key]=m.group(1).lower()
             if len(ids)==1:target=self.node({"doi":ids[0],**explicit},ev)
             elif not ids and explicit:target=self.node(explicit,ev)
-            elif not ids:
-                hits=title_hits(excerpt)
-                if len(hits)==1:
-                    matches=next(iter(hits.values()))
-                    if surname:matches=[n for n in matches if not n["authors"] or surname.casefold() in phrase(n["authors"][0]).split()]
-                    target=unique(matches)
-                if not target and surname and year:
-                    matches=[n for n in known if n["year"]==int(year) and n["authors"] and surname.casefold() in phrase(n["authors"][0]).split() and len(content(n["title"])&content(stripped))>=3]
-                    target=unique(matches)
+            elif not ids:target=self.node({"unstructured":stripped},ev)
             if target:
                 context=context_for(int(label.group(1) or label.group(2)) if label else None,surname,year)
+                if context:
+                    quote=context.get("excerpt","").lower()
+                    context["cue"]=next((cue for cue,pat in (("method_or_dataset",r"\b(use|used|method|dataset|adopt)"),("extension_or_improvement",r"extend|improv|build on"),("critique_or_limitation",r"limit|critic|fail"),("comparison_or_background",r"compar|background|related")) if re.search(pat,quote)),"unclassified")
                 self.edge(owner,target,ev,context=context)
             else:unresolved+=1
         if unresolved:self.advisory_notes.append({"file":file,"issue":f"{unresolved} unresolved PDF reference entries"})
@@ -495,6 +578,22 @@ class Loader:
                                 if kind in ("doi","pmid","pmcid","arxiv"):item[kind]=xml_text(pubid)
                             record["references"].append(item)
                         self.walk(record,file,f"xml:article:{ai+1}")
+                    for ai,article in enumerate(root.findall('.//PubmedArticle') if root.tag!='PubmedArticle' else [root]):
+                        handled=True; meta=article.find('.//Article')
+                        if meta is None:continue
+                        rec={'title':xml_text(meta.find('.//ArticleTitle')),'abstract':xml_text(meta.find('.//Abstract')),'year':xml_text(meta.find('.//PubDate/Year')),'pmid':xml_text(article.find('.//PMID')),'authors':[],'references':[]}
+                        for author in meta.findall('.//Author'):
+                            rec['authors'].append(' '.join(xml_text(author.find(k)) for k in ('ForeName','LastName')).strip())
+                        for ident in article.findall('.//ArticleIdList/ArticleId'):
+                            k=ident.get('IdType','').lower()
+                            if k in ('doi','pmid','pmcid'):rec[k]=xml_text(ident)
+                        for ref in article.findall('.//ReferenceList/Reference'):
+                            item={'unstructured':xml_text(ref.find('Citation'))}
+                            for ident in ref.findall('.//ArticleId'):
+                                k=ident.get('IdType','').lower()
+                                if k in ('doi','pmid','pmcid'):item[k]=xml_text(ident)
+                            rec['references'].append(item)
+                        self.walk(rec,file,f'xml:pubmed:{ai+1}')
                     if not handled:self.walk(conv(root),file,"xml:"+root.tag)
                 elif ext==".ris":
                     obj={}
@@ -517,20 +616,11 @@ class Loader:
                         if header is None:header=[c.lower().replace(" ","_") for c in cells]
                         else:self.walk(dict(zip(header,cells)),file,f"line:{i}")
                 elif ext==".bib":
-                    for m in re.finditer(r"@\w+\s*\{([^,]+),(.*?)(?=\n@|\Z)",path.read_text(encoding="utf-8-sig"),re.S):
-                        obj={"id":m.group(1)}
-                        for k,v in re.findall(r'(\w+)\s*=\s*[{"]([^}"]+)',m.group(2)):obj[k.lower()]=v
-                        self.node(obj,self.anchor(file,"bib:"+m.group(1)))
+                    for obj in bib_records(path.read_text(encoding='utf-8-sig')):self.node(obj,self.anchor(file,'bib:'+obj['id']))
             except Exception as e:self.issues.append({"file":file,"issue":"parse error: "+type(e).__name__+": "+str(e)[:160]})
         for s,t,a,r in self.pending:self.edge(self.endpoint(s,a),self.endpoint(t,a),a,r)
         return {"nodes":list(self.nodes.values()),"edges":self.edges,"files":self.files,"issues":self.issues,"warnings":self.issues,"advisory_notes":self.advisory_notes,"pdf_digest":self.pdf_digest,"imports":self.imports,"requests":self.requests}
 
-import unicodedata
-from itertools import combinations
-def fingerprint(s):
-    return " ".join(re.findall(r"[^\W_]+",unicodedata.normalize("NFKC",s or "").casefold()))
-def tokens(s): return set(fingerprint(s).split())
-def jaccard(a,b): return len(a&b)/len(a|b) if a|b else 0.
 def authors(n):
     return {surname(x) for x in (n.get("authors") or []) if surname(x)}
 def surname(x):
@@ -549,9 +639,11 @@ def notice(n):
     return ""
 def version(n):
     s=(n.get("type","")+" "+n.get("venue","")+" "+n.get("doi","")).lower()
-    if "preprint" in s or "posted-content" in s or "arxiv" in s or "biorxiv" in s or "chemrxiv" in s or "10.1101/" in s or n.get("identifiers",{}).get("arxiv"):return "preprint"
+    if "preprint" in s or "posted-content" in s or "arxiv" in s or "biorxiv" in s or "chemrxiv" in s or re.search(r"10\.(1101|21203|26434|20944|2139|31219|22541)/",s) or n.get("identifiers",{}).get("arxiv"):return "preprint"
+    if "pdf_full" in s:return "pdf_full"
     if "proceeding" in s or "conference" in s:return "conference"
     if "journal" in s or re.search(r"\b(?:nature|science|pnas)\b",s):return "journal"
+    if n.get('reference_mention'):return 'reference_stub'
     return "unspecified"
 def relation_dois(n):
     result=set()
@@ -563,6 +655,21 @@ def relation_dois(n):
                     d=doi(x.get("id","") if isinstance(x,dict) else x)
                     if d:result.add(d)
     return result
+def sequel_conflict(a,b):
+    def number(value):
+        if value.isdigit():return int(value)
+        roman={'i':1,'v':5,'x':10}
+        return sum(-roman[ch] if i+1<len(value) and roman[ch]<roman[value[i+1]] else roman[ch] for i,ch in enumerate(value))
+    def markers(n):
+        text=n.get("title","").casefold()
+        explicit={k:{number(v) for x,v in re.findall(r'\b(part|paper|edition|version|phase|release|stage)\s+([ivx]+|\d+)\b',text) if x==k}
+                  for k in ('part','paper','edition','version','phase','release','stage')}
+        explicit['version'].update(int(v) for v in re.findall(r'\bv(\d+)\b',text))
+        for token,value in re.findall(r'\b([^\W\d_]+)\s+(\d+|[ivx]{2,})\b(?![-\u2010-\u2014]\w)',text):
+            if token not in STOP and token not in explicit:explicit.setdefault(token,set()).add(number(value))
+        return explicit
+    x,y=markers(a),markers(b)
+    return any(x[k] and y[k] and x[k].isdisjoint(y[k]) for k in x.keys()&y.keys())
 def match(a,b,c):
     if notice(a)!=notice(b) and (notice(a) or notice(b)):
         # Same DOI may carry retraction flag; preserve that status via merging exact IDs.
@@ -570,13 +677,22 @@ def match(a,b,c):
     if a["doi"] and a["doi"]==b["doi"]:return {"rule":"exact DOI","value":a["doi"]}
     for k,v in a["identifiers"].items():
         if b["identifiers"].get(k)==v and v:return {"rule":"exact "+k,"value":v}
-    if a["raw_id"] and a["raw_id"]==b["raw_id"] and not (a["doi"] and b["doi"] and a["doi"]!=b["doi"]):
+    if sequel_conflict(a,b):return None
+    if a["raw_id"] and a["raw_id"]==b["raw_id"] and a["namespace"]==b["namespace"] and not (a["doi"] and b["doi"] and a["doi"]!=b["doi"]):
+        if any(k in b['identifiers'] and b['identifiers'][k]!=v for k,v in a['identifiers'].items()):return None
         if a["title"] and b["title"] and jaccard(tokens(a["title"]),tokens(b["title"]))<0.8:return None
         if first_author(a) and first_author(b) and first_author(a)!=first_author(b):return None
         return {"rule":"same explicit source identifier","value":a["raw_id"]}
     if notice(a) or notice(b):return None
     if (b["doi"] and b["doi"] in relation_dois(a)) or (a["doi"] and a["doi"] in relation_dois(b)):
         return {"rule":"explicit version relation"}
+    if a.get("title_from_reference") or b.get("title_from_reference"):
+        if a.get("title_from_reference") and b.get("title_from_reference"):
+            ac,bc=tokens(a['title'])-STOP,tokens(b['title'])-STOP
+            similarity=jaccard(ac,bc)
+            if (not a['doi'] or not b['doi'] or a['doi']==b['doi']) and first_author(a) and first_author(a)==first_author(b) and a['year'] and a['year']==b['year'] and len(ac&bc)>=4 and similarity>=.88:
+                return {'rule':'shared parsed reference title-author-year','title_similarity':similarity}
+        return None
     at,bt=fingerprint(a["title"]),fingerprint(b["title"])
     if len(at.split())<3 or len(bt.split())<3:return None
     ts=jaccard(tokens(at),tokens(bt)); au=jaccard(authors(a),authors(b))
@@ -590,15 +706,15 @@ def match(a,b,c):
         number_words={"1":"one","2":"two","3":"three","4":"four","5":"five","6":"six","7":"seven","8":"eight","9":"nine","10":"ten"}
         ac,bc=({number_words.get(t,t) for t in tokens(at)}-stop,{number_words.get(t,t) for t in tokens(bt)}-stop)
         compatible=at==bt or (main(a)==main(b) and len(main(a).split())>=4) or (len(ac&bc)>=4 and jaccard(ac,bc)>=0.85)
-        if compatible and delta<=2:return {"rule":"preprint-journal title-first-author-year","title_similarity":round(ts,4),"year_delta":delta,"versions":[va,vb]}
+        if compatible and delta<=2 and (min(len(authors(a)),len(authors(b)))<2 or au>=0.60):return {"rule":"preprint-journal title-first-author-year","title_similarity":round(ts,4),"year_delta":delta,"versions":[va,vb]}
         return None
-    if delta>2 or ts<c["title_similarity"] or au<c["author_overlap"]:return None
+    if delta>1 or (at!=bt and ts<0.92) or au<0.80:return None
     if a["doi"] and b["doi"] and a["doi"]!=b["doi"]:return None
     if a["doi"]!=b["doi"] and at!=bt and au<0.8:return None
     return {"rule":"title-author-year compatible","title_similarity":round(ts,4),"author_overlap":round(au,4),"year_delta":delta,"versions":[va,vb]}
 def resolve(raw,c):
     nodes={n["id"]:n for n in raw["nodes"]}
-    parents={k:k for k in nodes}; groups={k:{k} for k in nodes}; evidence=[]
+    parents={k:k for k in nodes}; groups={k:{k} for k in nodes}; evidence=[]; ambiguous_pairs=[]
     def find(x):
         while parents[x]!=x:x=parents[x]
         return x
@@ -607,9 +723,11 @@ def resolve(raw,c):
     for k,n in nodes.items():
         keys=["doi:"+n["doi"]] if n["doi"] else []
         keys+=["id:"+t+":"+v for t,v in n["identifiers"].items()]
-        if n["raw_id"]:keys.append("raw:"+n["raw_id"])
+        if n["raw_id"]:keys.append("raw:"+n["namespace"]+":"+n["raw_id"])
         keys+=["doi:"+v for v in relation_dois(n)]
         keys+=["title:"+t for t in tokens(n["title"]) if len(t)>3]
+        if n.get('title_from_reference') and first_author(n) and n['year']:
+            keys.append(f"reference:{first_author(n)}:{n['year']}")
         for x in set(keys):index.setdefault(x,[]).append(k)
     pairs=set()
     for ids in index.values():
@@ -619,6 +737,10 @@ def resolve(raw,c):
     for a,b in sorted(pairs):
         ev=match(nodes[a],nodes[b],c)
         if ev:matches.append((0 if ev["rule"].startswith("exact") else 1 if "explicit" in ev["rule"] else 2,a,b,ev))
+        else:
+            u,v=nodes[a],nodes[b]; sim=jaccard(tokens(u['title']),tokens(v['title']))
+            if (0.72<=sim<0.85 and authors(u)&authors(v)) or (sim==1 and not (u['authors'] and v['authors'] and u['year'] and v['year'])):
+                ambiguous_pairs.append({'left':a,'right':b,'signals':{'title_similarity':sim},'conflicts':[], 'decision':'unresolved'})
     for _,a,b,ev in sorted(matches,key=lambda x:x[:3]):
         x,y=find(a),find(b)
         if x==y:continue
@@ -627,6 +749,7 @@ def resolve(raw,c):
         for u in groups[x]:
             for v in groups[y]:
                 nu,nv=nodes[u],nodes[v]
+                if sequel_conflict(nu,nv) and not (nu['doi'] and nu['doi']==nv['doi']):incompatible=True
                 if nu["doi"] and nv["doi"] and nu["doi"]!=nv["doi"] and not any(match(nodes[i],nodes[j],c) for i in groups[x] for j in groups[y] if nodes[i]["doi"]==nu["doi"] and nodes[j]["doi"]==nv["doi"]):incompatible=True
                 if fingerprint(nu["title"]) and fingerprint(nu["title"])==fingerprint(nv["title"]) and first_author(nu) and first_author(nv) and first_author(nu)!=first_author(nv) and not (nu["doi"] and nu["doi"]==nv["doi"]):incompatible=True
                 if notice(nu)!=notice(nv) and (notice(nu) or notice(nv)) and nu["doi"]!=nv["doi"]:incompatible=True
@@ -636,34 +759,73 @@ def resolve(raw,c):
     canon={}; clusters=[]; mapping={}
     for ids in sorted(groups.values(),key=lambda x:sorted(x)):
         members=[nodes[k] for k in sorted(ids)]
-        ranked=sorted(members,key=lambda n:(version(n)=="journal",bool(n["doi"]),bool(n["title"]),len(n["authors"]),bool(n["year"])),reverse=True)
+        ranked=sorted(members,key=lambda n:(bool(n['title'] and not n['title_from_reference']),{'journal':5,'conference':4,'pdf_full':3,'unspecified':3,'preprint':2}.get(version(n),0),bool(n["doi"]),bool(n["title"]),len(n["authors"]),bool(n["year"])),reverse=True)
         best=ranked[0]
         cid="doi:"+best["doi"] if best["doi"] else "work:"+digest("|".join(sorted(ids)))
         if cid in canon:cid+=":"+digest("|".join(sorted(ids)))
         n={"id":cid,"canonical_work_id":cid}
-        conflicts={}
+        conflicts={}; n['field_sources']={}
         for field in ("title","doi","authors","year","venue","type","abstract","citation_count","reference_text"):
             vals=[]
             for r in (sorted(ranked,key=lambda x:not any(a["file"].lower().endswith(".pdf") for a in x["sources"])) if field=="abstract" else ranked):
                 v=r[field]
                 if v not in (None,"",[]) and v not in vals:vals.append(v)
-            n[field]=vals[0] if vals else None
+            n[field]=(vals[0] if vals else None) if field in ('abstract','reference_text') else best[field]
+            if n[field] not in (None,'',[]):n['field_sources'][field]=next(r['sources'][0] for r in ranked if r[field]==n[field])
             if len(vals)>1:conflicts[field]=vals if field!="abstract" else [v[:250] for v in vals]
         n["identifiers"]={k:v for r in reversed(ranked) for k,v in r["identifiers"].items()}
         n["institutions"]=sorted({i for r in members for i in r["institutions"]})
+        n['field_sources']['identifiers']={k:next(r['sources'][0] for r in ranked if r['identifiers'].get(k)==v) for k,v in n['identifiers'].items()}
+        n['field_sources']['institutions']=[r['sources'][0] for r in ranked if r['institutions']]
         n["sources"]=list({(a["file"],a["locator"],a.get("excerpt")):a for r in members for a in r["sources"]}.values())
         n["aliases"]=sorted({v for r in members for v in [r["doi"],r["raw_id"],*r["identifiers"].values()] if v})
         n["warnings"]=sorted({notice(r) for r in members if notice(r)})
         n["conflicts"]=conflicts
-        n["versions"]=[{"raw_id":r["id"],"doi":r["doi"],"title":r["title"],"year":r["year"],"identifiers":r["identifiers"],"version":version(r),"sources":r["sources"]} for r in members]
+        n["versions"]=[{"raw_id":r["id"],"doi":r["doi"],"title":r["title"],"title_from_reference":r['title_from_reference'],"year":r["year"],"identifiers":r["identifiers"],"version":version(r),"sources":r["sources"]} for r in members]
         n["merge_evidence"]=[e for e in evidence if set(e["members"])<=ids]
         canon[cid]=n
         for k in ids:mapping[k]=cid
         clusters.append({"canonical_work_id":cid,"members":n["versions"],"merge_evidence":n["merge_evidence"],"conflicts":conflicts,"warnings":n["warnings"]})
+    # Second pass: resolve reference mentions and local placeholders against all harvested works.
+    unresolved=[]; remap={}
+    rich={cid:n for cid,n in canon.items() if any((not nodes[r['raw_id']]['reference_mention'] or r['doi'] and not r['title_from_reference']) and not nodes[r['raw_id']]['import_mention'] and nodes[r['raw_id']]['title'] for r in n['versions'])}
+    for cid,n in canon.items():
+        members=[nodes[v['raw_id']] for v in n['versions']]
+        if cid in rich or any(m['doi'] or m['identifiers'] for m in members):continue
+        m=max(members,key=lambda item:(bool(item['title']),bool(first_author(item)),bool(item['year'])))
+        title=tokens(m['title'])-STOP; hits=[]
+        for k,w in rich.items():
+            same_id=m['raw_id'] and m['raw_id'] in w['aliases']
+            sim=jaccard(title,tokens(w['title'])-STOP)
+            au=not first_author(m) or not first_author(w) or first_author(m)==first_author(w)
+            yr=not m['year'] or not w['year'] or abs(m['year']-w['year'])<=1
+            if same_id and (not m['title'] or sim>=0.85) and au and yr:
+                local=any(nodes[v['raw_id']]['namespace']==m['namespace'] for v in w['versions']);hits.append((3 if local else 2,k))
+            elif len(title)>=3 and au and yr and sim>=0.70:
+                if sim==1 or len(title&(tokens(w['title'])-STOP))>=4 and m['year'] and w['year'] and first_author(m) and first_author(m)==first_author(w):hits.append((sim,k))
+        hits.sort(reverse=True)
+        if hits and hits[0][0]>=0.85 and (len(hits)==1 or hits[0][0]-hits[1][0]>=0.10):remap[cid]=hits[0][1]
+        elif hits or m['reference_mention'] and (m['reference_text'] or m['title']):
+            unresolved.append({**m['sources'][0],'raw_excerpt':m['reference_text'],'candidate_work_ids':[x[1] for x in hits]})
+            if not any(r['title'] or r['doi'] or r['identifiers'] for r in members):remap[cid]=None
+    for cid,new in remap.items():
+        if new:
+            canon[new]['sources']+= [a for a in canon[cid]['sources'] if a not in canon[new]['sources']]
+            canon[new]['aliases']=sorted(set(canon[new]['aliases']+canon[cid]['aliases']))
+        for k,v in list(mapping.items()):
+            if v==cid:mapping[k]=new
+        del canon[cid]
+    # Attach explicit notice relations without folding the notice into the work.
+    for cid,n in canon.items():
+        if not n['warnings']:continue
+        for target,w in canon.items():
+            if cid==target:continue
+            if any(w['doi'] and w['doi'] in str(nodes[v['raw_id']]['relations']).lower() for v in n['versions']) or (w['title'] and fingerprint(w['title']) in fingerprint(n['title']) and len(tokens(w['title']))>=3):
+                w.setdefault('linked_notice',[]).append({'work_id':cid,'title':n['title'],'warnings':n['warnings']})
     edges={}
     for e in raw["edges"]:
         s,t=mapping[e["source"]],mapping[e["target"]]
-        if s==t:continue
+        if not s or not t or s==t:continue
         r=e["relation"]
         if r!="cites":s,t=sorted((s,t))
         key=(s,t,r)
@@ -674,7 +836,8 @@ def resolve(raw,c):
     imports=[]
     for x in raw["imports"]:
         item=dict(x);item["canonical_work_id"]=mapping.get(x["id"]);imports.append(item)
-    return {"nodes":canon,"edges":list(edges.values()),"identity_clusters":clusters,"imports":imports,"issues":raw["issues"],"warnings":raw["issues"],"advisory_notes":raw.get("advisory_notes",[]),"files":raw["files"],"requests":raw.get("requests",[]),"mapping":mapping}
+    ambiguous_pairs=[{**p,'left':mapping[p['left']],'right':mapping[p['right']]} for p in ambiguous_pairs if mapping[p['left']] and mapping[p['right']] and mapping[p['left']]!=mapping[p['right']]]
+    return {"nodes":canon,"edges":list(edges.values()),"identity_clusters":[x for x in clusters if x['canonical_work_id'] in canon],"ambiguous_identity_pairs":ambiguous_pairs,"unresolved_references":unresolved,"imports":imports,"issues":raw["issues"],"warnings":raw["issues"],"advisory_notes":raw.get("advisory_notes",[]),"files":raw["files"],"requests":raw.get("requests",[]),"mapping":mapping}
 
 def import_status(items):
     values=set()
@@ -693,10 +856,9 @@ def import_status(items):
 def declared_resources(root, case, task):
     """Only existing, non-symlink paths under the input or organizer roots."""
     roots=[root.resolve(),Path("/organizer").resolve(),Path("/environment").resolve()]
-    environment=Path("/environment/resources.yaml")
     text=json.dumps(case,ensure_ascii=False)+"\n"+task
-    if environment.is_file() and not environment.is_symlink():
-        text+="\n"+environment.read_text(encoding="utf-8",errors="replace")
+    for environment in [r/'resources.yaml' for r in roots]:
+        if environment.is_file() and not environment.is_symlink():text+="\n"+environment.read_text(encoding="utf-8",errors="replace")
     files=set()
     for match in re.finditer(r'(?:/input/|/organizer/|/environment/|(?:\.\.?/)?)[^\s"<>|,;{}\[\]]+\.(?:pdf|json|jsonl|ndjson|csv|tsv|xml|bib|ris|md|txt)\b',text,re.I):
         candidate=Path(match.group())
@@ -729,9 +891,6 @@ def extract(case_path, task_path, root, work, output):
     case=read(case_path,{})
     task=task_path.read_text(encoding="utf-8-sig") if task_path.is_file() else ""
     schema=contract(case)
-    result_path=output/"result.json"
-    if not result_path.exists():
-        write(result_path,make_partial_skeleton(case,schema,[]))
     config=read(Path(__file__).resolve().parent.parent/"config/defaults.json",{})
     loader=Loader(root,work=work)
     raw=loader.load(declared_resources(root,case,task))
@@ -750,7 +909,7 @@ def extract(case_path, task_path, root, work, output):
            "contract_summary":describe_contract(schema),"inventory":graph["files"],"nodes":nodes,
            "edges":[e for e in graph["edges"] if e["relation"]=="cites"],
            "ambiguous_edges":[e for e in graph["edges"] if e["relation"]!="cites"],
-           "identity_clusters":clusters,"local_import_state":state,"pdf_digest":loader.pdf_digest,
+           "identity_clusters":clusters,"ambiguous_identity_pairs":graph['ambiguous_identity_pairs'],"unresolved_references":graph['unresolved_references'],"local_import_state":state,"pdf_digest":loader.pdf_digest,
            "pdf_label_discrepancies":loader.discrepancies,"observed_requests":graph["requests"],
            "warnings":graph["warnings"],"advisory_notes":graph["advisory_notes"],"known_ids":known_identifiers(nodes)}
     # Keep only seed-selection inputs, never embed entire case/task payloads.
@@ -759,6 +918,7 @@ def extract(case_path, task_path, root, work, output):
     facts["detected_seeds"]=explicit
     facts["unresolved_seeds"]=unresolved
     write(work/"facts.json",facts)
+    write(work/'case_contract.json',{'case_id':facts['case_id'],'output_contract':schema,**{k:case[k] for k in ('max_hops','focus_terms') if k in case}})
     lines=["# Fact pack","## Output contract",facts["contract_summary"]]
     if loader.discrepancies:
         lines[1:1]=["## \u26a0\ufe0f Label vs PDF Discrepancies"]+[f"- {x['file']} vs {x['metadata_file']}: {', '.join(x['fields'])}; PDF: {x['pdf_title']}; metadata: {x['metadata_title']}" for x in loader.discrepancies]
