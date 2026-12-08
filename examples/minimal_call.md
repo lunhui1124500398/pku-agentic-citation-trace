@@ -1,9 +1,33 @@
-# 示例调用 — example_only: true
-示意输出（非正式评测结果）。Create a separate input directory, copy minimal_input_case.json to input/case.json, and create input/task.md containing "Trace the synthetic illustrative seed." From the skill root:
+# Minimal call
+
+Use minimal_input_case.json as the local case.json in an isolated input directory. The IDs and scientific descriptions are illustrative.
+
 ```sh
-python scripts/citation_pipeline.py init --case input/case.json --task input/task.md --input-root input --work work --output run_output
-python scripts/citation_pipeline.py trace --work work
-python scripts/citation_pipeline.py finalize --work work
-python scripts/validate_result.py --work work
+python -I -X utf8 /skills/weekly-skill/scripts/extract_fact_pack.py --case /input/case.json --input-root /input
+python -I -X utf8 /skills/weekly-skill/scripts/run_citation_engine.py
 ```
-Actual canonical IDs are generated from input records. The accompanying minimal_output_result.json is abbreviated illustrative output, not an evaluation result or a literal validator fixture.
+
+Read both Markdown briefs and the exact schema. In /app/work/build_result.py, load facts.json and citation_evidence.json, copy the observed candidate and edge identities, and write the exact case fields plus a source-supported scientific interpretation. The minimal_output_result.json illustrates the shape.
+
+```python
+import json
+from pathlib import Path
+w, o = Path("/app/work"), Path("/app/output")
+f = json.loads((w / "facts.json").read_text(encoding="utf-8"))
+t = json.loads((w / "citation_evidence.json").read_text(encoding="utf-8"))
+c = t["candidates"][0]
+result = {
+    "case_id": f["case_id"], "status": "partial",
+    "candidates": [{"work_id": c["id"], "title": c["title"],
+                    "reason": "The graph establishes an illustrative direct reference; method details are unavailable."}],
+    "edges": f["edges"],
+    "uncertainty": ["Synthetic example; scientific content unavailable."]
+}
+(o / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2)+"\n", encoding="utf-8")
+(o / "report.md").write_text("Illustrative direct citation. Scientific content unavailable.\n", encoding="utf-8")
+```
+
+```sh
+python -I -X utf8 /app/work/build_result.py
+python -I -X utf8 /skills/weekly-skill/scripts/audit_output.py
+```

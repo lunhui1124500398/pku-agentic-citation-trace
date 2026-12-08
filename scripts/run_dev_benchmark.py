@@ -8,10 +8,10 @@ import hashlib
 import itertools
 import json
 import tempfile
-from case_io import read, write
-from graph_loader import Loader, doi
-from entity_resolver import resolve, fingerprint
-from graph_analyzer import analyze
+import time
+from contract_tools import read, write
+from extract_fact_pack import extract, doi, fingerprint
+from run_citation_engine import run
 
 BASE=Path(__file__).resolve().parent.parent
 SEED="10.1038/s41586-021-03819-2"
@@ -57,7 +57,7 @@ def main():
     # Same input records for both arms. Move observed seed-directed references into
     # a synthetic response wrapper to test incoming direction, not new edges.
     with tempfile.TemporaryDirectory() as tmp:
-        root=Path(tmp);citing=[];seedrefs=observed[SEED]["reference"]
+        base=Path(tmp);root=base/"input";root.mkdir();work=base/"work";out=base/"output";citing=[];seedrefs=observed[SEED]["reference"]
         for item in records:
             kept=[]
             for ref in item.get("reference",[]):
@@ -70,6 +70,7 @@ def main():
         assert {(doi(x["citingPaper"]["DOI"]),SEED) for x in citing}=={e for e in raw_edges if e[1]==SEED}
         # Baseline: exact normalized-title dedup, backward seed refs only; DOI
         # ordering is deterministic, no relevance signal or forward/coupled search.
+        baseline_start=time.perf_counter()
         title_groups={}
         for d,item in observed.items():title_groups.setdefault(fingerprint(item["title"][0]),set()).add(d)
         baseline_pairs={frozenset(p) for g in title_groups.values() for p in itertools.combinations(sorted(g),2)}
@@ -77,10 +78,15 @@ def main():
         baseline_rank=sorted({t for _,t in baseline_edges})
         # Baseline supplies its direct edge as a one-hop explanation.
         baseline=metrics(baseline_rank,baseline_edges,set(baseline_rank),baseline_pairs)
-        graph=resolve(Loader(root).load(),read(BASE/"config/trace_defaults.json"))
-        assert not graph["issues"],graph["issues"]
-        seed=next(k for k,n in graph["nodes"].items() if SEED in n["aliases"])
-        result=analyze(graph,[seed],read(BASE/"config/trace_defaults.json"))
+        baseline["runtime_seconds"]=round(time.perf_counter()-baseline_start,6)
+        baseline["output_json_bytes"]=len(json.dumps({"ranked":baseline_rank,"edges":sorted(baseline_edges)}).encode("utf-8"))
+        write(root/"case.json",{"case_id":"public-development","seed_doi":SEED,"output_contract":{"fields":["case_id","status"]}})
+        start=time.perf_counter()
+        graph=extract(root/"case.json",root/"task.md",root,work,out)
+        result=run(work,out)
+        elapsed=time.perf_counter()-start
+        assert not graph["warnings"],graph["warnings"]
+        paths_by_id={p["target"]:p for p in result["paths"]}
         nodes=graph["nodes"]
         def ids(k):return {canonical(v["doi"]) for v in nodes[k]["versions"] if v["doi"]}
         ranked=[]
@@ -88,16 +94,20 @@ def main():
         for n in result["candidates"]:
             for d in sorted(ids(n["id"])):
                 if d not in ranked:ranked.append(d)
-                if n["path"] and all(h["evidence"] for h in n["path"]["hops"]):paths.add(d)
+                if n["id"] in paths_by_id and all(h["evidence"] for h in paths_by_id[n["id"]]["hops"]):paths.add(d)
         edges={(s,t) for e in graph["edges"] if e["relation"]=="cites" for s in ids(e["source"]) for t in ids(e["target"]) if s!=t}
         pairs={frozenset(p) for n in nodes.values() for p in itertools.combinations(sorted({v["doi"] for v in n["versions"] if v["doi"] in observed}),2)}
-        v2=metrics(ranked,edges,paths,pairs)
+        v3=metrics(ranked,edges,paths,pairs)
+        v3["runtime_seconds"]=round(elapsed,6)
+        v3["output_json_bytes"]=(work/"citation_evidence.json").stat().st_size
+        v3["facts_json_bytes"]=(work/"facts.json").stat().st_size
+        v3["edge_sidecar_bytes"]=(out/"citation_edges.json").stat().st_size
         report={"development_only":True,"official_evaluation_claim":False,"seed_doi":SEED,
                 "dataset":{"crossref_works":len(records),"europepmc_records":len(epmc["resultList"]["result"]),
                            "explicit_doi_edges":len(raw_edges),"canonical_gold_edges":len(gold),
                            "forward_wrapper_edges":len(citing),"sha256":{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(corpus.glob("*.json"))}},
                 "gold_counts":{"backward":len(backward),"forward":len(forward),"parallel_coupled_named":len(parallel),"version_pairs":len(VERSIONS)},
-                "baseline":baseline,"skill_v2":v2,
+                "baseline":baseline,"skill_v3":v3,
                 "notes":["Snapshot-relative structural relevance, not scientific relevance judgments.","Edge-direction accuracy is conditional on emitted explicit DOI edges; missed edges are reflected by recall.","Path coverage is among DOI-bearing discoveries; baseline direct hops are valid explanations."]}
         write(BASE/"benchmark/dev_benchmark_metrics.json",report)
         print(json.dumps(report,indent=2))

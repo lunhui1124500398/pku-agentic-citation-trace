@@ -4,16 +4,15 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from case_io import write,read,adapt,validate
-from validate_result import check
-from citation_pipeline import settings,scan
-from graph_loader import Loader
-from entity_resolver import resolve
-from graph_analyzer import seed_ids
+import copy, time, hashlib
+from contract_tools import write, read, contract, validate_schema
+from extract_fact_pack import Loader, extract
+from run_citation_engine import run, seed_ids
+from audit_output import audit
 
 def synthetic_pdf(path,pages):
     def literal(s):return s.replace("\\","\\\\").replace("(","\\(").replace(")","\\)")
-    objects=[b"<< /Type /Catalog /Pages 2 0 R >>",b"",b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",b"<< /Title (Synthetic lattice calibration method) >>"]
+    objects=[b"<< /Type /Catalog /Pages 2 0 R >>",b"",b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",f"<< /Title ({literal(pages[0].splitlines()[0])}) >>".encode("ascii")]
     children=[]
     for page in pages:
         page_id=len(objects)+1;children.append(f"{page_id} 0 R")
@@ -28,31 +27,6 @@ def synthetic_pdf(path,pages):
     buf+=b"".join(f"{o:010d} 00000 n \n".encode() for o in offsets[1:])
     buf+=f"trailer\n<< /Size {len(offsets)} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
     path.write_bytes(buf)
-def pdf_regression(inp,work):
-    pages=["Synthetic lattice calibration\nmethod\n10.99999/example.seed\nAbstract: An explicitly synthetic experiment.\nIntroduction\nWe compare the approaches (Example et al., 2018).\nA second approach is evaluated by Sample and Person (2014).\nThe numerical methods are cited [1,2] and [1-3].",
-           "Methods\nThe calibration uses synthetic observations.\nReferences and Notes [1] Example, B. (2018). Synthetic lattice calibration reference.\n[2] Sample, A. (2014). Synthetic lattice calibration fundamentals.\n[3] Other, A. (2020). An unrelated reference.\nExample, B. (2018). Synthetic lattice calibration reference."]
-    # Separate author-year bibliography exercises unnumbered segmentation.
-    ay=[pages[0],"2. Works Cited Example, B. (2018). Synthetic lattice calibration reference.\nSample, A. (2014). Synthetic lattice calibration fundamentals."]
-    loader=Loader(inp);loader.load()
-    loader.pdf_pages("synthetic_author_year.pdf",ay)
-    contexts=[e.get("context") for e in loader.edges if e["evidence"][0]["file"]=="synthetic_author_year.pdf"]
-    assert any(c and "Example et al., 2018" in c["excerpt"] and c["locator"]=="page:1" for c in contexts),contexts
-    assert any(c and "Sample and Person (2014)" in c["excerpt"] for c in contexts),contexts
-    loader.pdf_pages("synthetic_numbered.pdf",pages)
-    assert any(e.get("context") and e["context"]["locator"]=="page:1" for e in loader.edges if e["evidence"][0]["file"]=="synthetic_numbered.pdf")
-    assert loader.pdf_digest[-1]["abstract"] and "Methods" in loader.pdf_digest[-1]["body_excerpt"]
-    # Real PDF file integration: cite 1-hop method only so 2-hop classic remains hop 2
-    # regardless of whether optional PDF extractors (pdftotext/fitz/pypdf) are installed.
-    ay_seed=[pages[0],"2. Works Cited Example, B. (2018). Synthetic lattice calibration reference."]
-    synthetic_pdf(inp/"synthetic.pdf",ay_seed)
-    raw=scan(inp,work,loader.deadline)
-    digest=read(work/"pdf_digest.json")
-    assert len(digest)==1 and digest[0]["title"]=="Synthetic lattice calibration method"
-    assert (work/digest[0]["text_file"]).exists()
-    if digest[0]["method"]!="pdf-info":
-        assert "synthetic experiment" in digest[0]["abstract"]
-        assert any(e.get("context") and "Example et al., 2018" in e["context"]["excerpt"] for e in raw["edges"])
-    else:assert raw["advisory_notes"]
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:
@@ -78,83 +52,181 @@ def main():
         write(inp/"semantic.json",{"id":"seed","references":[{"citedPaper":{"id":"method"}}],"citations":[{"citingPaper":{"id":"forward"}}]})
         write(inp/"openalex.json",{"id":"seed","referenced_works":["method"],"citations":[{"id":"oa-citer","title":"Synthetic citation extension"}]})
         write(inp/"related.json",{"id":"seed","citations":[{"id":"unknown-direction"}]})
-        write(inp/"local_state.json",{"records":[{"id":"method","title":nodes[2]["title"],"import_status":"already_imported"}]})
+        write(inp/"explicit_wrappers.json",{"id":"seed","citations":[{"citedPaper":{"id":"method"}},{"citingPaper":{"id":"forward"}}]})
+        write(inp/"local_state.json",{"records":[{"id":"method","title":nodes[2]["title"],"import_status":"already_imported"}],"local_import_state":{"parallel":"not_imported"}})
         write(inp/"crossref.json",{"message":{"DOI":"10.99999/example.seed","title":[nodes[0]["title"]],"type":"journal-article","reference":[{"article-title":"Synthetic lattice calibration reference","id":"method"}]}})
         write(inp/"epmc_refs.json",{"request":{"id":"1001","source":"MED"},"referenceList":{"reference":[{"id":"1002","source":"MED","title":"Offline fixture reference item"}]}})
         write(inp/"epmc_citations.json",{"request":{"id":"1001","source":"MED"},"citationList":{"citation":[{"id":"1003","source":"MED","title":"Offline fixture citing item"}]}})
         (inp/"edges.csv").write_text("citing,cited,relation\ncsv-citing,csv-cited,cites\n",encoding="utf-8")
         (inp/"edges.xml").write_text("<root><edge><citing>xml-citing</citing><cited>xml-cited</cited></edge></root>",encoding="utf-8")
-        case={"case_id":"synthetic-example-only","example_only":True,"query":{"seed":{"doi":"10.99999/example.seed"}},"output_contract":{"type":"object","required":["case_id","status","candidate_papers","citation_edges","uncertainty"],"properties":{"case_id":{"type":"string"},"status":{"enum":["partial","complete"]},"candidate_papers":{"type":"array"},"citation_edges":{"type":"array"},"uncertainty":{"type":"array"},"unset_optional":{"type":"string"}}}}
-        write(inp/"case.json",case);(inp/"task.md").write_text("Synthetic example only.",encoding="utf-8")
-        pdf_regression(inp,work)
-        env=dict(os.environ,PYTHONDONTWRITEBYTECODE="1")
-        script=Path(__file__).with_name("citation_pipeline.py")
-        def run(command,*args):
-            subprocess.run([sys.executable,"-I","-X","utf8",str(command),*map(str,args)],env=env,check=True)
-        run(script,"init","--case",inp/"case.json","--task",inp/"task.md","--input-root",inp,"--work",work,"--output",out)
+        (inp/"jats.xml").write_text('<article><front><article-meta><article-id pub-id-type="doi">10.99999/example.seed</article-id></article-meta></front><back><ref-list><ref><element-citation><article-title>Synthetic XML-only reference</article-title><pub-id pub-id-type="doi">10.99999/example.xml-ref</pub-id></element-citation></ref></ref-list></back></article>',encoding="utf-8")
+        (inp/"records.bib").write_text('@article{bib-source, title={Synthetic bibliographic item}, year={2020}, author={Bo Example}}\n',encoding="utf-8")
+        (inp/"records.ris").write_text("TY  - JOUR\nID  - ris-source\nTI  - Synthetic RIS record\nER  - \n",encoding="utf-8")
+        (inp/"table.md").write_text("| citing | cited | relation |\n|---|---|---|\n| md-citing | md-cited | cites |\n",encoding="utf-8")
+        # All version/identifier strings in this test are synthetic fixtures.
+        case={"case_id":"synthetic-example-only","query":{"seed":{"doi":"10.99999/example.seed"}},
+              "output_contract":{"json_schema":{"type":"object","additionalProperties":False,
+                  "required":["case_id","status","lineage_summary","method_genealogy","import_audit","sources","uncertainty","change_records"],
+                  "properties":{"case_id":{"type":"string"},"status":{"enum":["success","partial"]},
+                    "lineage_summary":{"type":"object","additionalProperties":False,"required":["summary","edge"],"properties":{"summary":{"type":"string"},"edge":{"$ref":"#/$defs/edge"}}},
+                    "method_genealogy":{"type":"array","items":{"type":"object"},"uniqueItems":True},
+                    "import_audit":{"type":"object","additionalProperties":False,"required":["work_id","import_status"],"properties":{"work_id":{"type":"string"},"import_status":{"enum":["already_imported","unknown"]}}},
+                    "sources":{"type":"array","items":{"type":"object"}},"uncertainty":{"type":"array","items":{"type":"string"}},"change_records":{"type":"array"}},
+                  "$defs":{"edge":{"type":"object","required":["source","target","relation"],"additionalProperties":False,
+                                     "properties":{"source":{"type":"string"},"target":{"type":"string"},"relation":{"const":"cites"}}}}}}}
+        write(inp/"case.json",case)
+        (inp/"task.md").write_text("Seed: 10.99999/example.seed\nOther reference: 10.99999/example.notice",encoding="utf-8")
+        page1="Synthetic lattice calibration method\nAda Sample, Bo Example\n2022\n10.99999/example.seed\nAbstract: An explicitly synthetic experiment.\nIntroduction\nWe compare Example et al. (2018) and related methods [1,2].\n"
+        refs="References and Notes\n[1] Example, B. (2018). Synthetic lattice calibration reference.\n[2] Example, B. (2018). Synthetic lattice calibration reference."
+        ay="2. Works Cited\nExample, B. (2018). Synthetic lattice calibration reference."
+        # Exercise page parser irrespective of optional PDF tools.
+        loader=Loader(inp,work=work);loader.load()
+        loader.pdf_pages("numbered.pdf",[page1,refs])
+        loader.pdf_pages("author_year.pdf",[page1,ay])
+        for d in loader.pdf_digest:
+            assert d["abstract"] and loader.nodes[d["owner"]]["abstract"]==d["abstract"]
+            assert (work/d["text_file"]).exists() and "text" not in d
+        assert any(e.get("context") and "[1,2]" in e["context"]["excerpt"] for e in loader.edges)
+        assert any(e.get("context") and "Example et al. (2018)" in e["context"]["excerpt"] for e in loader.edges)
+        write(inp/"wrong_label.json",{"id":"label","title":"Erroneous solar battery storage label","year":1999,"abstract":"wrong unrelated topic","pdf_file":"wrong_label.pdf"})
+        synthetic_pdf(inp/"wrong_label.pdf",[page1,ay])
+        fixture_pages={"wrong_label.pdf":[page1,ay]}
+        # Nine ~40 KB PDFs. Real extraction may be unavailable: the independent
+        # page-parser tests above still exercise abstract and citations.
+        filler="Synthetic stress sentence with repeated calibration tokens. "*14
+        for i in range(8):
+            pages=[f"Unique synthetic calibration paper {i}\nAda Sample\n2023\nAbstract: Synthetic stress abstract {i}.\nIntroduction\n"+ "\n".join([filler[:80]]*30)]
+            pages.extend("\n".join([filler[:80]]*42) for _ in range(12))
+            synthetic_pdf(inp/f"stress_{i}.pdf",pages)
+            fixture_pages[f"stress_{i}.pdf"]=pages
+        facts=extract(inp/"case.json",inp/"task.md",inp,work,out)
         assert read(out/"result.json")["status"]=="partial"
-        assert 0<(work/"corpus_brief.md").stat().st_size<=6000
-        assert read(work/"pdf_digest.json")
-        run(script,"trace","--work",work)
-        r=read(out/"result.json"); by={n["title"]:n for n in r["candidates"]}
-        assert len(r["seeds"])==1 and r["seeds"][0]["short_id"]=="S1"
-        assert 0<(work/"agent_brief.md").stat().st_size<=8000
-        assert "Review template" in (work/"agent_brief.md").read_text(encoding="utf8")
-        assert r["status"]=="complete" and "unset_optional" not in r
-        assert r["ambiguous_connections"]
-        identities={alias:n["id"] for n in r["nodes"] for alias in n["aliases"]}
-        actual={(e["source"],e["target"]) for e in r["edges"] if e["relation"]=="cites"}
-        for fr,to in [("1001","1002"),("1003","1001"),("csv-citing","csv-cited"),("xml-citing","xml-cited"),("classic","map-target"),("map-citer","seed"),("oa-citer","seed"),("forward","seed")]:
-            assert (identities[fr],identities[to]) in actual,(fr,to)
-        assert len(r["seeds"][0]["versions"])>=2
-        assert "10.99999/example.pre" in r["seeds"][0]["aliases"]
-        assert (identities["seed"],identities["unknown-direction"]) not in actual
-        assert (identities["seed"],identities["ambiguous-map"]) not in actual
-        assert by["Synthetic lattice calibration fundamentals"]["hop"]==2
-        assert "Bridge" in by["Synthetic lattice calibration reference"]["roles"]
-        assert by["Synthetic lattice calibration alternatives"]["signals"][0]["co_citation_count"]==1
-        assert by["Synthetic lattice calibration alternatives"]["signals"][0]["coupling_count"]==1
-        assert by["Synthetic lattice calibration extension"]["path"]["hops"][0]["traversal"]=="reverse_edge"
-        assert by["Retraction: Synthetic lattice calibration method"]["warnings"]
-        assert by["Synthetic lattice calibration reference"]["import_records"]
-        assert any(e["relation"]=="undirected_or_ambiguous" for e in r["edges"])
-        assert identities["seed"]!=identities["collision"]
-        write(work/"agent_review.json",{"decisions":{by["Synthetic lattice calibration alternatives"]["short_id"]:{"selection":"include","reason":"Synthetic shared references"}}})
-        run(script,"finalize","--work",work)
-        validator=script.with_name("validate_result.py")
-        run(validator,"--work",work)
-        assert read(out/"validation.json")["valid"] is True
-        r=read(out/"result.json")
-        chosen=next(n for n in r["candidates"] if n["short_id"]==by["Synthetic lattice calibration alternatives"]["short_id"])
-        assert chosen["review_evidence"] and r["status"]=="complete"
-        graph=resolve(Loader(inp).load(),settings(work))
-        assert seed_ids(graph,{"query":{}},{},"Trace 10.99999/example.seed")[0]
-        for allowed in ("success","complete","completed","ok","done"):
-            projected,missing=adapt({"status":"success"},{"output_contract":{"type":"object","required":["status"],"properties":{"status":{"enum":[allowed]},"not_mapped":{"type":"string"}}}})
-            assert projected["status"]==allowed and not missing and "not_mapped" not in projected
-        import copy
-        invented=copy.deepcopy(r);invented["candidates"][0]["doi"]="10.99999/fabricated"
-        assert not check(invented,case,graph)["valid"],"fabricated DOI must fail"
-        # Strict projection: aliases retain replayed orientation even when the
-        # contract deliberately excludes the anchor excerpt or evidence field.
-        strict={"case_id":case["case_id"],"output_contract":{"type":"object","additionalProperties":False,"required":["status","citation_links"],"properties":{"status":{"enum":["success","partial"]},"citation_links":{"type":"array","items":{"type":"object","additionalProperties":False,"required":["citing_id","cited_id","relation"],"properties":{"citing_id":{"type":"string"},"cited_id":{"type":"string"},"relation":{"type":"string"}}}}}}}
-        projected,missing=adapt(r,strict)
-        assert not missing and check(projected,strict,graph,graph["edges"])["valid"]
-        bad=copy.deepcopy(projected);edge=next(x for x in bad["citation_links"] if x["relation"]=="cites")
-        edge["citing_id"],edge["cited_id"]=edge["cited_id"],edge["citing_id"]
-        assert not check(bad,strict,graph,graph["edges"])["valid"]
-        # Explicit paraphrase at a real location binds exact verified anchors.
-        anchor=chosen["review_evidence"][0]
-        write(work/"agent_review.json",[{"doi":r["seeds"][0]["doi"],"selection":"include","reason":"Not a candidate"}])
-        run(script,"finalize","--work",work)
-        assert read(out/"result.json")["status"]=="partial"
-        write(work/"agent_review.json",{"decisions":[{"canonical_work_id":chosen["id"],"selection":"include","reason":"Verified shared references","evidence":[{**anchor,"excerpt":"Paraphrased fixture excerpt"}]}]})
-        run(script,"finalize","--work",work)
-        assert read(out/"result.json")["status"]=="complete"
-        assert next(n for n in read(out/"result.json")["candidates"] if n["id"]==chosen["id"])["review_evidence"][0]==anchor
-        run(validator,"--work",work)
-        e=next(e for e in r["edges"] if e["relation"]=="cites")
-        e["source"],e["target"]=e["target"],e["source"]
-        assert not check(r,case,graph)["valid"],"reversed edge must fail"
-        print(json.dumps({"self_test":"passed","valid":True,"synthetic_only":True}))
+        assert len(facts["pdf_digest"])==9 and facts["pdf_label_discrepancies"]
+        real_pdf=next(d for d in facts["pdf_digest"] if d["file"]=="wrong_label.pdf")
+        if real_pdf["method"]!="pdf-info":
+            assert real_pdf["abstract"] and facts["nodes"][real_pdf["owner"]]["abstract"]
+            assert any(a["file"]=="wrong_label.pdf" for e in facts["edges"] for a in e["contexts"])
+        else:assert facts["advisory_notes"]
+        # Independently exercise the full extraction/serialization pipeline with
+        # the exact large page fixtures even on hosts without optional readers.
+        from unittest.mock import patch
+        def fixture_pdf(loader,path,file):
+            pages=fixture_pages[path.name]
+            loader.pdf_pages(file,pages,"synthetic-page-fixture")
+            for item in loader.files:
+                if item["file"]==file:item["page_count"]=len(pages)
+        with patch.object(Loader,"pdf",fixture_pdf):
+            facts=extract(inp/"case.json",inp/"task.md",inp,work,out)
+        evidence=run(work,out)
+        assert all(d["abstract"] for d in facts["pdf_digest"])
+        assert sum((work/d["text_file"]).stat().st_size for d in facts["pdf_digest"])>300000
+        assert len(facts["pdf_digest"])==9
+        assert facts["pdf_label_discrepancies"],facts["pdf_digest"]
+        assert "Label vs PDF Discrepancies" in (work/"fact_pack.md").read_text(encoding="utf-8")
+        for digest in facts["pdf_digest"]:
+            if digest["abstract"]:assert facts["nodes"][digest["owner"]]["abstract"]
+        identities={alias:n["id"] for n in facts["nodes"].values() for alias in n["aliases"]}
+        edges={(e["source"],e["target"]) for e in facts["edges"]}
+        for fr,to in [("1001","1002"),("1003","1001"),("csv-citing","csv-cited"),("xml-citing","xml-cited"),("classic","map-target"),("map-citer","seed"),("oa-citer","seed"),("forward","seed"),("md-citing","md-cited"),("seed","10.99999/example.xml-ref")]:
+            assert (identities[fr],identities[to]) in edges,(fr,to)
+        assert "bib-source" in identities and "ris-source" in identities
+        assert identities["seed"]==identities["10.99999/example.pre"]!=identities["collision"]
+        assert facts["nodes"][identities["notice"]]["warnings"]
+        assert (identities["seed"],identities["ambiguous-map"]) not in edges
+        assert (identities["seed"],identities["unknown-direction"]) not in edges
+        assert facts["ambiguous_edges"]
+        by={c["id"]:c for c in evidence["candidates"]}
+        assert by[identities["classic"]]["hop"]==2
+        assert by[identities["parallel"]]["signals"][0]["co_citation_count"]==1
+        assert by[identities["parallel"]]["signals"][0]["coupling_count"]==1
+        assert by[identities["method"]]["import_status"]=="already_imported"
+        assert by[identities["classic"]]["import_status"]=="unknown"
+        assert by[identities["parallel"]]["import_status"]=="explicit_not_imported"
+        assert (identities["method"],identities["seed"]) not in edges
+        assert len(evidence["seeds"])==1 and evidence["seeds"][0]["short_id"]=="S1"
+        assert seed_ids(facts,{},{},"Other reference 10.99999/example.seed")[0]==[]
+        assert seed_ids(facts,{},{},"Seed: 10.99999/example.seed; compare 10.99999/example.notice")[0]==[identities["seed"]]
+        assert (work/"facts.json").stat().st_size<150000
+        assert (work/"citation_evidence.json").stat().st_size<150000
+        for filename in ("fact_pack.md","citation_brief.md"):assert (work/filename).stat().st_size<=8192
+        for filename in (work/"facts.json",work/"citation_evidence.json",out/"citation_edges.json"):
+            content=filename.read_text(encoding="utf-8")
+            assert "[page:" not in content and filler[:60]*3 not in content
+            assert len(content)<150000
+        # Simulate agent writing an exact contract with custom structured fields.
+        source=identities["seed"];target=identities["method"]
+        chosen=next(e for e in facts["edges"] if (e["source"],e["target"])==(source,target))
+        path=next(p for p in evidence["paths"] if p["target"]==identities["classic"])
+        result={"case_id":facts["case_id"],"status":"success",
+            "lineage_summary":{"summary":"Synthetic method is a reference; PDF label discrepancy flagged.","edge":{k:chosen[k] for k in ("source","target","relation")}},
+            "method_genealogy":[path],"import_audit":{"work_id":target,"import_status":"already_imported"},
+            "sources":chosen["evidence"],"uncertainty":["Retained graph only; metadata mismatch."],"change_records":[]}
+        assert validate_schema(result,contract(case))==[]
+        builder=work/"build_result.py"
+        builder.write_text(r'''import json
+from pathlib import Path
+w=Path(__file__).parent
+o=w.parent/"output"
+f=json.loads((w/"facts.json").read_text(encoding="utf-8"))
+t=json.loads((w/"citation_evidence.json").read_text(encoding="utf-8"))
+ids={a:n["id"] for n in f["nodes"].values() for a in n["aliases"]}
+source=t["seeds"][0]["id"]
+target=ids["method"]
+edge=next(e for e in f["edges"] if (e["source"],e["target"])==(source,target))
+path=next(p for p in t["paths"] if p["target"]==ids["classic"])
+result={"case_id":f["case_id"],"status":"success",
+ "lineage_summary":{"summary":"Synthetic method is a reference; PDF label discrepancy flagged.","edge":{k:edge[k] for k in ("source","target","relation")}},
+ "method_genealogy":[path],"import_audit":{"work_id":target,"import_status":"already_imported"},
+ "sources":edge["evidence"],"uncertainty":["Retained graph only; metadata mismatch."],"change_records":[]}
+(o/"result.json").write_text(json.dumps(result,ensure_ascii=False)+"\n",encoding="utf-8")
+(o/"report.md").write_text("Synthetic test only.",encoding="utf-8")
+''',encoding="utf-8")
+        subprocess.run([sys.executable,"-I","-X","utf8",str(builder)],check=True)
+        assert read(out/"result.json")==result
+        result_bytes=(out/"result.json").stat().st_size
+        assert result_bytes<100000
+        script=Path(__file__).with_name("audit_output.py")
+        def invoke(expected):
+            before=(out/"result.json").read_bytes()
+            start=time.perf_counter()
+            proc=subprocess.run([sys.executable,"-I","-X","utf8",str(script),"--case",str(inp/"case.json"),"--work",str(work),"--output",str(out)],capture_output=True,text=True,encoding="utf-8")
+            elapsed=time.perf_counter()-start
+            assert proc.returncode==expected,proc.stdout+proc.stderr
+            assert (out/"result.json").read_bytes()==before
+            assert read(work/"audit_report.json")["valid"]==(expected==0)
+            return elapsed
+        duration=invoke(0)
+        assert duration<1,duration
+        internal_audit=read(work/"audit_report.json")["seconds"]
+        assert internal_audit<0.5
+        # Verify no rerun overwrites a direct synthesis.
+        before=(out/"result.json").read_bytes()
+        run(work,out)
+        assert (out/"result.json").read_bytes()==before
+        def reject(mutator):
+            bad=copy.deepcopy(result);mutator(bad);write(out/"result.json",bad);invoke(1)
+        def reverse(b):
+            e=b["lineage_summary"]["edge"];e["source"],e["target"]=e["target"],e["source"]
+        reject(reverse)
+        reject(lambda b:b["method_genealogy"][0]["hops"][1].update({"from":source}))
+        reject(lambda b:b["method_genealogy"][0]["hops"][0].update({"traversal":"reverse_edge"}))
+        reject(lambda b:b["lineage_summary"].update(summary="Invented DOI 10.99999/fabricated"))
+        reject(lambda b:b["sources"].append({"file":"missing.pdf","locator":"page:1"}))
+        reject(lambda b:b["sources"].append({"file":"wrong_label.pdf","locator":"page:0"}))
+        reject(lambda b:b["sources"].append({"file":"wrong_label.pdf","locator":"page:100"}))
+        reject(lambda b:b.pop("import_audit"))
+        reject(lambda b:b["lineage_summary"].update(summary="A"*501000))
+        reject(lambda b:b["lineage_summary"].update(summary="B"*40000))
+        reject(lambda b:b["lineage_summary"].update(summary="\n".join(fixture_pages["wrong_label.pdf"])))
+        reject(lambda b:b["uncertainty"].append("PMID: 99999999"))
+        reject(lambda b:b["uncertainty"].append("The work has zero global citations"))
+        reject(lambda b:b["import_audit"].update({"work_id":identities["classic"],"import_status":"new"}))
+        # Reference, combinator and scalar assertions.
+        assert audit({**result,"uncertainty":["Missing snapshot does not imply zero global citations."]},case,facts,facts["edges"],evidence)["valid"]
+        assert validate_schema(3,{"allOf":[{"type":"integer"},{"minimum":4}]})
+        assert not validate_schema("a",{"oneOf":[{"const":"a"},{"const":"b"}]})
+        assert validate_schema([1,1],{"type":"array","uniqueItems":True})
+        assert validate_schema({"extra":1},{"type":"object","additionalProperties":False})
+        print(json.dumps({"self_test":"passed","synthetic_only":True,"pdfs":len(facts["pdf_digest"]),"facts_bytes":(work/"facts.json").stat().st_size,"evidence_bytes":(work/"citation_evidence.json").stat().st_size,"result_bytes":result_bytes,"audit_seconds":internal_audit,"audit_wall_seconds":round(duration,6)}))
+
 if __name__=="__main__":main()

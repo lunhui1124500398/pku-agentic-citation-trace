@@ -1,0 +1,218 @@
+"""Independent, read-only audit of the agent's exact contract output."""
+import sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import argparse
+import json
+import hashlib
+import re
+import time
+from collections import defaultdict
+from contract_tools import read, write, contract, validate_schema
+from extract_fact_pack import DOI, doi
+
+CANONICAL = re.compile(r"\bwork:[a-zA-Z0-9_-]+")
+TYPED_IDS = {
+    "pmid": re.compile(r"(?:\bPMID\s*[:=]?\s*|pubmed\.ncbi\.nlm\.nih\.gov/)(\d+)\b",re.I),
+    "pmcid": re.compile(r"\bPMC\d+\b",re.I),
+    "arxiv": re.compile(r"(?:\barxiv\s*[:=]?\s*|arxiv\.org/(?:abs|pdf)/)(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+/\d{7})\b",re.I),
+}
+SOURCE_KEYS=("citing","citing_id","citing_doi","citing_work_id","citing_paper_id","citingPaper","source","source_id","source_doi")
+TARGET_KEYS=("cited","cited_id","cited_doi","cited_work_id","cited_paper_id","citedPaper","target","target_id","target_doi")
+
+def first(obj,keys):
+    return next((obj[k] for k in keys if k in obj),None)
+
+def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True,work_dir=None):
+    errors=validate_schema(result,contract(case))
+    warnings=[]
+    def fail(path,message):errors.append({"path":path,"error":message})
+    def warn(path,message):warnings.append({"path":path,"warning":message})
+    nodes=facts["nodes"]
+    known={str(x).lower() for x in facts["known_ids"]}
+    aliases=defaultdict(set)
+    for cid,n in nodes.items():
+        for value in [cid,n.get("doi"),*n["aliases"]]:
+            if value:aliases[str(value).lower()].add(cid)
+        for k,v in n["identifiers"].items():aliases[k+":"+v].add(cid)
+        for version in n.get("versions",[]):
+            for k,v in version.get("identifiers",{}).items():aliases[k+":"+v].add(cid)
+    for n in (evidence or {}).get("seeds",[])+(evidence or {}).get("candidates",[]):
+        aliases[n["short_id"].lower()].add(n["id"])
+    def resolve(v):
+        if isinstance(v,dict):v=first(v,("canonical_work_id","work_id","id","doi","DOI","paper_id"))
+        if not isinstance(v,(str,int)):return None
+        s=str(v).lower()
+        matches=aliases.get(s) or aliases.get(doi(s),set())
+        return next(iter(matches)) if len(matches)==1 else None
+    allowed={(e["source"],e["target"]):e for e in facts["edges"]}
+    ambiguous={(e["source"],e["target"]) for e in facts["ambiguous_edges"]}
+    inventory={x["file"]:x for x in facts["inventory"]}
+    full_text_hashes={d.get("normalized_text_sha256") for d in facts["pdf_digest"] if d.get("normalized_text_sha256")}
+    anchors=defaultdict(list)
+    for a in [a for n in nodes.values() for a in n["sources"]]+[a for e in facts["edges"]+facts["ambiguous_edges"] for a in e["evidence"]+e["contexts"]]:
+        anchors[a["file"],a["locator"]].append(a)
+    for state in facts["local_import_state"].values():
+        for item in state["records"]:
+            a=item["source"];anchors[a["file"],a["locator"]].append(a)
+    for item in facts["observed_requests"]:
+        a=item["source"];anchors[a["file"],a["locator"]].append(a)
+
+    pdf_pages_cache={}
+    pdf_text_map={d["file"]:d.get("text_file") for d in facts.get("pdf_digest",[]) if d.get("file") and d.get("text_file")}
+    def page_text(file,page_num):
+        if not work_dir or file not in pdf_text_map:return ""
+        if file not in pdf_pages_cache:
+            tf=Path(work_dir)/pdf_text_map[file]
+            pages={}
+            if tf.is_file():
+                raw=tf.read_text(encoding="utf-8",errors="replace")
+                for seg in re.finditer(r"\[page:(\d+)\]\s*\n(.*?)(?=\n\[page:\d+\]\s*\n|\Z)",raw,re.S):
+                    pages[int(seg.group(1))]=" ".join(seg.group(2).split()).casefold()
+            pdf_pages_cache[file]=pages
+        return pdf_pages_cache[file].get(page_num,"")
+    def check_id(value,path,key=""):
+        if not isinstance(value,(str,int)):return
+        text=str(value)
+        if isinstance(value,str):
+            for m in DOI.finditer(text):
+                if doi(m.group()) not in known:fail(path,"Unobserved DOI: "+doi(m.group()))
+            for m in CANONICAL.finditer(text):
+                if m.group().lower() not in known:fail(path,"Unobserved canonical work ID: "+m.group())
+            for kind,pattern in TYPED_IDS.items():
+                for m in pattern.finditer(text):
+                    v=re.sub(r"v\d+$","",m.group(1 if m.lastindex else 0).lower())
+                    if kind+":"+v not in known:fail(path,"Unobserved "+kind+": "+v)
+        k=key.lower().replace("_","")
+        if k in ("doi","doiurl") and text and text.strip().lower() not in ("unknown","unavailable","n/a","none","null","not available","missing") and not doi(text):fail(path,"Invalid DOI value: "+text)
+        if k in ("pmid","pmcid","arxiv","arxivid"):
+            kind=k.replace("id","") if k=="arxivid" else k
+            v=re.sub(r"v\d+$","",text.lower().split(":")[-1].strip())
+            if v and kind+":"+v not in known:fail(path,"Unobserved "+kind+": "+v)
+        if k in ("canonicalworkid","canonicalid","workid","paperid","shortid") and text and not resolve(value):fail(path,"Unobserved work identity: "+text)
+    def check_anchor(obj,path,choices=None):
+        file=first(obj,("file","source_file"))
+        loc=first(obj,("locator","source_locator","anchor","page"))
+        if file is None:return
+        if isinstance(file,str) and file.startswith("/input/") and file[7:] in inventory:file=file[7:]
+        if not isinstance(file,str) or file not in inventory:
+            fail(path,"Unknown source file: "+str(file));return
+        if isinstance(loc,int):loc=f"page:{loc}"
+        if loc is None:return
+        if not isinstance(loc,str):fail(path,"Invalid source locator");return
+        m=re.search(r"page:\s*(-?\d+)",loc)
+        if m:
+            page=int(m.group(1))
+            if page<1 or page>inventory[file].get("page_count",float("inf")):fail(path,"PDF page out of range")
+        observed=anchors.get((file,loc),[])
+        if choices is not None:
+            observed=[a for a in choices if a["file"]==file and a["locator"]==loc]
+            if not observed:fail(path,"Anchor does not support this edge")
+        elif not m and not observed and loc not in ("","/"):fail(path,"Unverified source locator")
+        if "excerpt" in obj:
+            ex=str(obj["excerpt"])
+            norm_ex=" ".join(ex.split()).casefold()
+            in_anchor=any(ex==a.get("excerpt") or (norm_ex and norm_ex in " ".join(str(a.get("excerpt","")).split()).casefold()) for a in observed)
+            in_page=bool(m and norm_ex and norm_ex in page_text(file,int(m.group(1))))
+            if not in_anchor and not in_page:fail(path,"Unverified source excerpt; use a paraphrase without an excerpt field or an observed quote")
+    def pair_for(obj):
+        return resolve(first(obj,SOURCE_KEYS)),resolve(first(obj,TARGET_KEYS))
+
+    def walk(value,path="$",key=""):
+        if isinstance(value,list):
+            for i,v in enumerate(value):walk(v,f"{path}[{i}]",key)
+        elif isinstance(value,dict):
+            s,t=first(value,SOURCE_KEYS),first(value,TARGET_KEYS)
+            relation=value.get("relation",value.get("edge_type","cites"))
+            if s is None and t is None and "traversal" not in value and "relation" in value:
+                s,t=value.get("from"),value.get("to")
+            if s is not None and t is not None and "hops" not in value:
+                pair=resolve(s),resolve(t)
+                if relation in ("undirected_or_ambiguous","ambiguous"):
+                    if pair not in ambiguous and pair[::-1] not in ambiguous:fail(path,"Unobserved ambiguous connection")
+                elif relation in ("cites","citation","reference","references","directed","citing_to_cited") or any(k in value for k in SOURCE_KEYS[:5]+TARGET_KEYS[:5]) or resolve(s) and resolve(t) and "edge" in path.lower():
+                    if pair not in allowed:fail(path,"Unobserved citation edge or reversed direction")
+                    else:
+                        for field in ("evidence","contexts"):
+                            for i,a in enumerate(value.get(field,[]) if isinstance(value.get(field),list) else []):
+                                if isinstance(a,dict):check_anchor(a,f"{path}.{field}[{i}]",allowed[pair][field])
+            if "traversal" in value:
+                a,b=resolve(value.get("from")),resolve(value.get("to"))
+                direction=value["traversal"]
+                pair=(a,b) if direction=="forward_edge" else (b,a)
+                if direction not in ("forward_edge","reverse_edge") or pair not in allowed or (s is not None and t is not None and pair!=pair_for(value)):
+                    fail(path,"Invalid hop orientation or unobserved directed edge")
+            if isinstance(value.get("hops"),list):
+                hops=value["hops"]
+                current=resolve(first(value,("seed","source","start")))
+                goal=resolve(first(value,("target","end","destination")))
+                if not current or not goal:fail(path,"Path requires resolvable seed and target")
+                if "length" in value and value["length"]!=len(hops):fail(path+".length","Path length mismatch")
+                for i,h in enumerate(hops):
+                    if not isinstance(h,dict) or resolve(h.get("from"))!=current or not h.get("traversal"):
+                        fail(f"{path}.hops[{i}]","Broken path continuity or missing traversal")
+                    current=resolve(h.get("to")) if isinstance(h,dict) else None
+                if current!=goal:fail(path+".target","Path does not reach target")
+            if "file" in value or "source_file" in value:check_anchor(value,path)
+            cid=resolve(first(value,("canonical_work_id","work_id","canonical_id","id","doi","DOI","paper_id")))
+            if cid:
+                state=first(value,("import_status","local_status","import_state","library_status"))
+                if isinstance(state,str):
+                    actual=facts["local_import_state"][cid]["status"]
+                    if state.lower().replace(" ","_") in ("new","not_imported","newly_discovered","explicit_not_imported") and actual!="explicit_not_imported":
+                        fail(path,"New/not-imported state unsupported by explicit local record")
+            for k,v in value.items():
+                if k.startswith("work:") or DOI.search(k):check_id(k,path+"."+k)
+                walk(v,path+"."+k,k)
+        elif isinstance(value,(str,int)):
+            check_id(value,path,key)
+            if isinstance(value,str):
+                if len(value)>12000 or re.search(r"\[page:\d+\]\s*\n",value) or (len(value)>80 and hashlib.sha256(" ".join(value.split()).encode("utf-8")).hexdigest() in full_text_hashes):fail(path,"Raw PDF text dump or oversized field")
+                if re.search(r"scientific relevance requires review",value,re.I):warn(path,"Core paper still has boilerplate scientific analysis")
+                for match in re.finditer(r"\b(?:searched (?:the )?(?:live|web|internet)|(?:complete|exhaustive|global) citation coverage|zero (?:global |total )?citations|no citations (?:exist|worldwide)|never (?:been )?cited)\b",value,re.I):
+                    preceding=value[max(0,match.start()-100):match.start()]
+                    if not re.search(r"\b(?:not|cannot|can't|no evidence|unknown|unverified|unsupported|avoid|doesn.t mean|don.t infer|neither)\b",preceding,re.I):
+                        fail(path,"Unsupported global/live citation claim")
+    if not isinstance(result,dict):fail("$","Result requires a JSON object")
+    else:
+        if "case_id" in result and result["case_id"]!=case.get("case_id",case.get("id","unknown")):fail("$.case_id","Case ID mismatch")
+        if isinstance(result.get("status"),str) and result["status"].lower() not in ("success","complete","completed","ok","done","partial","incomplete","partial_success","failed","error","blocked"):
+            warn("$.status","Check that status represents an honest completion state")
+        if result.get("status") in ("success","complete","completed") and (facts["warnings"] or facts.get("unresolved_seeds")) and not result.get("uncertainty"):
+            warn("$.uncertainty","Extraction or seed uncertainty needs disclosure")
+        walk(result)
+        if facts["pdf_label_discrepancies"]:
+            text=json.dumps(result,ensure_ascii=False).lower()
+            if not re.search(r"discrepanc|mismatch|contradict|mislabel|wrong label|metadata conflict|label conflict|inconsisten|标签|冲突|不一致",text):
+                fail("$","Disclose PDF versus metadata/label discrepancies")
+    if size>500000:fail("$","result.json exceeds 500 KB")
+    if sidecar is not None and sidecar!=facts["edges"]:fail("$.citation_edges","Sidecar differs from extracted directed edge table")
+    if not report_exists:warn("$.report","report.md missing")
+    return {"valid":not errors,"errors":errors,"warnings":warnings,"audited_nodes":len(nodes),"audited_edges":len(allowed)}
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--case",type=Path,default=Path("/input/case.json"))
+    parser.add_argument("--work",type=Path,default=Path("/app/work"))
+    parser.add_argument("--output",type=Path,default=Path("/app/output"))
+    a=parser.parse_args()
+    start=time.perf_counter()
+    facts=read(a.work/"facts.json")
+    case=read(a.case)
+    path=a.output/"result.json"
+    size=path.stat().st_size if path.is_file() else 0
+    result=read(path) if size<=500000 else None
+    if facts is None or case is None or result is None:
+        report={"valid":False,"errors":[{"path":"$","error":"Missing/unreadable required JSON or result.json exceeds 500 KB"}],"warnings":[]}
+    else:
+        sidecar=read(a.output/"citation_edges.json")
+        report=audit(result,case,facts,sidecar,read(a.work/"citation_evidence.json"),size,(a.output/"report.md").is_file(),work_dir=a.work)
+        if (a.output/"citation_edges.json").exists() and sidecar is None:
+            report["valid"]=False;report["errors"].append({"path":"$.citation_edges","error":"Invalid edge sidecar JSON"})
+    report["seconds"]=round(time.perf_counter()-start,6)
+    write(a.work/"audit_report.json",report)
+    print(json.dumps(report,ensure_ascii=False,indent=2))
+    raise SystemExit(0 if report["valid"] else 1)
+if __name__=="__main__":main()
