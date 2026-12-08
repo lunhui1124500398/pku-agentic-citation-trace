@@ -4,8 +4,8 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-import copy, re
-from contract_tools import read
+import copy, re, json
+from contract_tools import read, path_parts
 from extract_fact_pack import (Loader, resolve, DOI, doi, tokens, STOP, first_author, notice, resource_roots,
                                sequel_conflict, normalize_quote, known_identifiers, import_status)
 
@@ -47,7 +47,16 @@ def apply_updates(facts,evidence,patches,work,input_root):
             text=' '.join(pages.get(i,'') for i in range(page-1,page+2))
             q=normalize_quote(quote)
             if q and q not in normalize_quote(pages.get(page,'')) and any(q in normalize_quote(pages.get(i,'')) for i in (page-1,page+1)):raise ValueError('Quote occurs on a different PDF page')
-        else:text=path.read_text(encoding='utf-8-sig')
+        else:
+            text=path.read_text(encoding='utf-8-sig')
+            if path.suffix.lower()=='.json' and locator!='/':
+                if locator.startswith(('/','$')):
+                    try:
+                        value=json.loads(text)
+                        for part in path_parts(locator):value=value[int(part)] if isinstance(value,list) else value[part.strip("'")]
+                        text=json.dumps(value,ensure_ascii=False)
+                    except (KeyError,IndexError,ValueError,TypeError):raise ValueError(f'Invalid JSON locator {file} {locator}')
+                elif not locator.startswith('line:'):raise ValueError(f'JSON record requires a pointer, JSONPath or line locator: {file}')
         q=normalize_quote(quote)
         if sum(c.isalnum() for c in q)<15 or q not in normalize_quote(text):raise ValueError(f'Quote not verified in {file} {locator}')
         return {'file':file,'locator':locator,'excerpt':quote,'verified_review':True},q

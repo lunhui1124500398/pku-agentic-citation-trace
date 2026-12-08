@@ -10,7 +10,7 @@ import hashlib
 import re
 import time
 from collections import defaultdict
-from contract_tools import read, write, contract, validate_schema
+from contract_tools import read, write, contract, validate_schema, completion_diagnostics, remaining_placeholders
 from extract_fact_pack import DOI, doi, tokens, jaccard, fingerprint, normalize_quote
 from verified_updates import source_path
 
@@ -26,11 +26,30 @@ TARGET_KEYS=("cited","cited_id","cited_doi","cited_work_id","cited_paper_id","ci
 def first(obj,keys):
     return next((obj[k] for k in keys if k in obj),None)
 
-def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True,work_dir=None,input_root=None):
+def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True,work_dir=None,input_root=None,synthesis_meta=None):
     errors=validate_schema(result,contract(case))
     warnings=[]
     def fail(path,message):errors.append({"path":path,"error":message})
     def warn(path,message):warnings.append({"path":path,"warning":message})
+    meta=synthesis_meta
+    if meta is None and evidence is not None:
+        saved=read(Path(work_dir)/'applied_reviews.json',{}) if work_dir else {}
+        old=read(Path(work_dir)/'synthesis_meta.json',{}) if work_dir else {}
+        initial=read(Path(work_dir)/'initial_draft.json') if work_dir else None
+        pending=remaining_placeholders(result,old)
+        # A committed empty finalize removes the initial marker. Its absence
+        # alone does not establish that a custom result was authored.
+        custom=old.get('custom_saved',False) or (
+            (initial is not None and result!=initial or not old)
+            and not saved.get('reviews') and not saved.get('contract_overrides')
+        )
+        has_agent_input=bool(saved.get('reviews') or saved.get('contract_overrides') or facts.get('update_history') or custom)
+        meta=completion_diagnostics(facts,evidence,saved.get('reviews'),bool(old.get('finalized') or custom),pending,custom,has_agent_input=has_agent_input)
+    meta=meta or {'completion_ready':False,'unmapped_required_paths':[],'unreviewed_pdf_files':[],'unreviewed_core_ids':[]}
+    for item in meta['unmapped_required_paths']:warn(item['path'],'Contract mapping pending: '+item['reason'])
+    if meta['unreviewed_pdf_files']:warn('$','Unreviewed local PDFs: '+', '.join(x['file'] for x in meta['unreviewed_pdf_files']))
+    if meta['unreviewed_core_ids']:warn('$','Unreviewed core candidates: '+', '.join(meta['unreviewed_core_ids']))
+    pending_paths={item["path"] for item in meta["unmapped_required_paths"]}
     nodes=facts["nodes"]
     known={str(x).lower() for x in facts["known_ids"]}
     aliases=defaultdict(set)
@@ -80,6 +99,8 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
     def check_id(value,path,key=""):
         if not isinstance(value,(str,int)):return
         text=str(value)
+        if path in pending_paths and text.lower() in ('unknown','unresolved','unavailable','n/a','') and isinstance(result,dict) and result.get('status') in ('partial','incomplete','partial_success'):
+            return
         if isinstance(value,str):
             for m in DOI.finditer(text):
                 if doi(m.group()) not in known:fail(path,"Unobserved DOI: "+doi(m.group()))
@@ -158,7 +179,10 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
                 if relation in ("undirected_or_ambiguous","ambiguous"):
                     if pair not in ambiguous and pair[::-1] not in ambiguous:fail(path,"Unobserved ambiguous connection")
                 elif relation in ("cites","cited_by","citation","reference","references","directed","citing_to_cited") or any(k in value for k in SOURCE_KEYS[:5]+TARGET_KEYS[:5]) or key.lower() in ('edges','citation_edges','edge','citation_edge'):
-                    if pair not in allowed:fail(path,"Unobserved citation edge or reversed direction")
+                    pending_endpoint=any(path+'.'+k in pending_paths for k in SOURCE_KEYS+TARGET_KEYS+('from','to'))
+                    if pair not in allowed:
+                        if pending_endpoint and result.get('status') in ('partial','incomplete','partial_success'):warn(path,'Citation endpoints pending contract mapping')
+                        else:fail(path,"Unobserved citation edge or reversed direction")
                     else:
                         for field in ("evidence","contexts"):
                             for i,a in enumerate(value.get(field,[]) if isinstance(value.get(field),list) else []):
@@ -212,10 +236,14 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
     if not isinstance(result,dict):fail("$","Result requires a JSON object")
     else:
         if "case_id" in result and result["case_id"]!=case.get("case_id",case.get("id","unknown")):fail("$.case_id","Case ID mismatch")
+        if 'case_id' not in result and contract(case).get('additionalProperties') is not False:warn('$.case_id','Missing case_id in permissive result')
         if isinstance(result.get("status"),str) and result["status"].lower() not in ("success","complete","completed","ok","done","partial","incomplete","partial_success","failed","error","blocked"):
             warn("$.status","Check that status represents an honest completion state")
-        if result.get('status') in ('success','complete','completed','ok','done') and evidence is not None and (not evidence.get('seeds') or not facts['edges'] or evidence.get('unresolved_seeds')):
-            fail('$.status','Completion requires resolved seeds and directed citation evidence')
+        if result.get('status') in ('success','complete','completed','ok','done') and evidence is not None:
+            seeds={x['id'] for x in evidence['seeds']}
+            if not seeds or evidence.get('unresolved_seeds') or not any(e['relation']=='cites' and (e['source'] in seeds or e['target'] in seeds) for e in facts['edges']):
+                fail('$.status','Completion requires resolved seeds and seed-connected directed citation evidence')
+            if meta['unmapped_required_paths']:fail('$.status','Completion has unresolved automatic contract placeholders')
         if result.get("status") in ("success","complete","completed") and (facts["warnings"] or facts.get("unresolved_seeds")) and not result.get("uncertainty"):
             warn("$.uncertainty","Extraction or seed uncertainty needs disclosure")
         walk(result)
@@ -224,15 +252,14 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
             if not re.search(r"discrepanc|mismatch|contradict|mislabel|wrong label|metadata conflict|label conflict|inconsisten|标签|冲突|不一致",text):
                 fail("$","Disclose PDF versus metadata/label discrepancies")
     if size>500000:fail("$","result.json exceeds 500 KB")
-    elif size>250000:warn("$","result.json exceeds 250 KB compact target")
-    elif size>=219900:warn("$","result.json exceeds the automatic draft size target")
+    elif size>=340000:warn("$","result.json reaches the 340 KB automatic draft size target")
     if sidecar is not None:
         try:
             def edge_set(items):return {(resolve(e['source']),resolve(e['target']),e['relation']) for e in items}
             if edge_set(sidecar)!=edge_set(facts['edges']):fail('$.citation_edges','Sidecar differs from extracted directed edge table')
         except (TypeError,KeyError):fail('$.citation_edges','Invalid edge sidecar')
     if not report_exists:warn("$.report","report.md missing")
-    return {"valid":not errors,"errors":errors,"warnings":warnings,"audited_nodes":len(nodes),"audited_edges":len(allowed)}
+    return {**meta,"valid":not errors,"completion_ready":bool(meta["completion_ready"] and not errors),"errors":errors,"warnings":warnings,"audited_nodes":len(nodes),"audited_edges":len(allowed)}
 
 def main():
     parser=argparse.ArgumentParser()

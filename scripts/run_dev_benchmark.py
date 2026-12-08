@@ -86,7 +86,15 @@ def main():
         result=run(work,out)
         checkpoint=read(out/'result.json')
         assert read(work/'audit_report.json')['valid'],read(work/'audit_report.json')['errors'][:5]
-        assert checkpoint['status']=='partial' and len(checkpoint)==29 and 'tracking_ablation' in checkpoint and (out/'result.json').stat().st_size<220000,(list(checkpoint),(out/'result.json').stat().st_size)
+        expected_fields={'case_id','status','sources','uncertainty','change_records','seeds','network_summary','roles',
+                         'local_import_state','pdf_label_discrepancies','tracking_ablation','scope','search_log','quality_checks',
+                         'traces','backward_trace','forward_trace','screening','ambiguous_identity_pairs','unresolved_references',
+                         'related_candidates','excluded_candidates','identity_clusters','edges','candidates','selected_candidates',
+                         'paths','directed_paths','nodes'}
+        assert checkpoint['status']=='partial' and len(checkpoint)==29 and set(checkpoint)==expected_fields,(expected_fields-set(checkpoint),list(checkpoint))
+        assert checkpoint['sources'] and (out/'result.json').stat().st_size<340000
+        assert len(json.dumps(checkpoint['local_import_state'],ensure_ascii=False,separators=(',',':')).encode('utf-8'))<6000
+        assert all("path" in row and "sources" in row for row in checkpoint["candidates"])
         elapsed=time.perf_counter()-start
         assert not graph["warnings"],graph["warnings"]
         paths_by_id={p["target"]:p for p in result["paths"]}
@@ -112,7 +120,7 @@ def main():
                            "explicit_doi_edges":len(raw_edges),"canonical_gold_edges":len(gold),
                            "forward_wrapper_edges":len(citing),"sha256":{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(corpus.glob("*.json"))}},
                 "gold_counts":{"backward":len(backward),"forward":len(forward),"parallel_coupled_named":len(parallel),"version_pairs":len(VERSIONS)},
-                "baseline":baseline,"skill_v5":v3,
+                "baseline":baseline,"skill_v6":v3,
                 "notes":["Snapshot-relative structural relevance, not scientific relevance judgments.","Edge-direction accuracy is conditional on emitted explicit DOI edges; missed edges are reflected by recall.","Path coverage is among DOI-bearing discoveries; baseline direct hops are valid explanations."]}
         write(BASE/"benchmark/dev_benchmark_metrics.json",report)
         print(json.dumps(report,indent=2))

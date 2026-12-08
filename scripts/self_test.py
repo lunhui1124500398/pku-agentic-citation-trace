@@ -245,7 +245,15 @@ def v5_regression(root):
         assert (env/'records.html').resolve() in declared_resources(inp,{},'Use environment/records.html')
         with patch.object(Loader,'pdf',lambda loader,path,file:loader.pdf_pages(file,pdf_pages)):facts,evidence=compile_workspace(c,inp/'task.md',inp,work,out)
     finally:os.chdir(old)
-    result=read(out/'result.json');assert result['status']=='partial' and len(result)>=28
+    result=read(out/'result.json')
+    expected_fields={'case_id','status','sources','uncertainty','change_records','seeds','network_summary','roles',
+                     'local_import_state','pdf_label_discrepancies','tracking_ablation','scope','search_log','quality_checks',
+                     'traces','backward_trace','forward_trace','screening','ambiguous_identity_pairs','unresolved_references',
+                     'related_candidates','excluded_candidates','identity_clusters','edges','candidates','selected_candidates',
+                     'paths','directed_paths','nodes'}
+    assert result['status']=='partial' and len(result)==29 and set(result)==expected_fields
+    assert result['sources'] and result['local_import_state'] and result['roles'] and result['screening'] and result['nodes']
+    assert len(json.dumps(result['local_import_state'],ensure_ascii=False,separators=(',',':')).encode('utf-8'))<6000
     assert result['selected_candidates'] and result['selected_candidates'][0]['decision']=='include'
     assert read(work/'audit_report.json')['valid'],read(work/'audit_report.json')
     assert len(evidence['seeds'])==1 and not evidence['unresolved_seeds']
@@ -270,16 +278,12 @@ def v5_regression(root):
     enum_schema={'type':'object','additionalProperties':False,'properties':{'candidates':{'type':'array','items':{'type':'object','additionalProperties':False,'properties':{'selection':{'enum':['selected','candidate']}}}}}}
     assert synthesize_contract_draft(case,enum_schema,facts,evidence)['candidates'][0]['selection']=='selected'
     assert synthesize_contract_draft(case,strict,{**facts,'edges':[]},evidence,finalized=True)['status']=='partial'
-    # The automatic draft budget and the official audit ceiling are independent.
-    for count,valid,warning in ((230,True,'automatic draft'),(260,True,'250 KB'),(500,False,None)):
-        large={'status':'partial','payload':['calibration '*83]*count}
-        size=len(json.dumps(large).encode('utf-8'))
-        # 500 blocks are over 500 KB after JSON framing.
-        if count==500:large['payload'].append('calibration '*83);size=len(json.dumps(large).encode('utf-8'))
-        report=audit(large,case,facts,evidence=evidence,size=size)
+    # Check the advisory and hard size boundaries independently.
+    for size,valid,warning in ((230000,True,False),(339999,True,False),(340000,True,True),(350000,True,True),(500000,True,True),(500001,False,False)):
+        report=audit({'status':'partial'},case,facts,evidence=evidence,size=size)
         assert report['valid']==valid,(size,report)
-        if warning:assert any(warning in x['warning'] for x in report['warnings']),(size,report)
-        else:assert any('500 KB' in x['error'] for x in report['errors'])
+        assert any('340 KB' in x['warning'] for x in report['warnings'])==warning,(size,report)
+        if not valid:assert any('500 KB' in x['error'] for x in report['errors'])
     # Simulate separate mount points: replacement is permitted only within a destination directory.
     source=root/'copy-source';source.write_bytes(b'new contents')
     dest=out/'copy-dest';dest.write_bytes(b'old contents')
@@ -372,9 +376,151 @@ def v5_regression(root):
     assert 'model3,5' in contexts['10.99999/context.3'] and 'model3,5' in contexts['10.99999/context.5']
     assert not contexts['10.99999/context.4']
 
+def v6_regression(root):
+    from compile_workspace import compile_workspace
+    from tracer_sdk import WorkspaceSDK
+    from verified_updates import apply_updates
+    from ablation_metrics import compute_tracking_ablation
+    inp=root/'v6-input';inp.mkdir();work=root/'v6-work';out=root/'v6-output'
+    seed='10.99999/v6.seed'; ref='10.99999/v6.ref'; stub='10.99999/v6.stub'; citer='10.99999/v6.citer'
+    pre='10.99999/v6.pre'; journal='10.99999/v6.journal'; supplement='10.99999/v6.supp'; dat='10.99999/v6.dat'
+    records=[{'DOI':seed,'title':'Synthetic coastal model seed','year':2020,'author':[{'given':'Ada','family':'Vale'}],
+              'relation':{'cites':[{'id':ref,'id-type':'doi'},{'id':stub,'id-type':'doi'}],'is-cited-by':[{'id':citer,'id-type':'doi'}]}},
+             {'DOI':ref,'title':'Older independent foundational algorithm','year':1999,'author':[{'given':'Lee','family':'Stone'}]},
+             {'DOI':citer,'title':'Later model comparison paper','year':2022},
+             {'DOI':journal,'title':'Synthetic versioned calibration method','type':'journal-article'},
+             {'DOI':journal,'title':'Synthetic versioned calibration method','year':2021,'authors':['Ada Vale']}]
+    write(inp/'records.json',{'message':{'items':records}})
+    write(inp/'datacite.json',{'data':[{'attributes':{'doi':dat,'titles':[{'title':'DataCite model paper'}],'creators':[{'givenName':'Ada','familyName':'Vale','affiliation':[{'name':'Example Institute'}]}],'publicationYear':2023,'descriptions':[{'description':'Synthetic model methods'}],
+        'relatedIdentifiers':[{'relatedIdentifier':seed,'relationType':'Cites'},{'relatedIdentifier':ref,'relationType':'IsCitedBy'}]}},
+        {'attributes':{'doi':pre,'titles':[{'title':'Synthetic versioned calibration method'}],'creators':[{'name':'Ada Vale'}],'publicationYear':2020,'types':{'resourceTypeGeneral':'Preprint'},
+        'relatedIdentifiers':[{'relatedIdentifier':journal,'relationType':'IsPreprintOf'},{'relatedIdentifier':supplement,'relationType':'HasSupplement'}]}},
+        {'attributes':{'doi':supplement,'titles':[{'title':'Supplementary material to calibration study'}],'relatedIdentifiers':[{'relatedIdentifier':pre,'relationType':'IsSupplementTo'}]}}]})
+    write(inp/'scopus.json',{'abstracts-retrieval-response':{'coredata':{'dc:title':'Publisher coastal research','prism:doi':'10.99999/v6.scopus','dc:creator':'Ada Vale','prism:coverDate':'2024-01-01','prism:publicationName':'Example Journal'},
+         'bibrecord':{'tail':{'bibliography':{'reference':[{'ref-info':{'ref-title':{'ref-titletext':'Older independent foundational algorithm'}},'ref-fulltext':f'Stone, L. (1999). Older independent foundational algorithm. {ref}'}]}}}}})
+    schema={'type':'object','required':['case_id','status','candidates','selected_papers','bespoke_analysis','count'],'properties':{
+         'case_id':{'type':'string'},'status':{'enum':['partial','success']},'bespoke_analysis':{'type':'string'},'count':{'type':'integer'},'optional_custom':{'type':'string'},
+         'candidates':{'type':'array','items':{'type':'object','properties':{'id':{'type':'string'},'title':{'type':'string'},'network_summary':{'type':'object'}}}},
+         'selected_papers':{'type':'array','items':{'type':'object','properties':{'id':{'type':'string'},'title':{'type':'string'}}}}}}
+    case={'case_id':'v6-synthetic','seed_doi':seed,'output_contract':schema};case_path=inp/'case.json';write(case_path,case)
+    pdf_page=f'Synthetic coastal model seed\nAda Vale\n2020\n{seed}\nAbstract: Synthetic coastal model.\nIntroduction\nReferences\n[1] Stone, L. (1999). Older independent foundational algorithm. {ref}'
+    synthetic_pdf(inp/'seed.pdf',[pdf_page])
+    from unittest.mock import patch
+    with patch.object(Loader,'pdf',lambda self,path,file:self.pdf_pages(file,[pdf_page])):
+        facts,e=compile_workspace(case_path,inp/'task.md',inp,work,out)
+    report=read(work/'audit_report.json');result=read(out/'result.json')
+    assert report['valid'] and not report['completion_ready'] and result['status']=='partial'
+    assert {x['path'] for x in report['unmapped_required_paths']}=={'$.bespoke_analysis','$.count'},report
+    assert '$.bespoke_analysis' in (work/'review_brief.md').read_text(encoding='utf8')
+    assert [x['file'] for x in report['unreviewed_pdf_files']]==['seed.pdf']
+    assert not audit({**result,'status':'success'},case,facts,evidence=e,work_dir=work,input_root=inp)['valid']
+    nested={'type':'object','required':['candidates'],'properties':{'candidates':{'type':'array','items':{'type':'object','required':['network_summary'],'properties':{'network_summary':{'type':'object'}}}}}}
+    nested_meta={}
+    nested_result=synthesize_contract_draft(case,nested,facts,e,synthesis_meta=nested_meta)
+    assert nested_result['candidates'][0]['network_summary']=={} and any(x['path']=='$.candidates[0].network_summary' for x in nested_meta['unmapped_required_paths'])
+    assert 'optional_custom' not in result and all('network_summary' not in c for c in result['candidates'])
+    assert all(set(('doi','path','sources','roles','import_status','reason'))<=c.keys() for c in result['candidates'])
+    stubrow=next(c for c in result['candidates'] if c['doi']==stub)
+    assert stubrow['selection']=='uncertain' and all(c['doi']!=stub for k in ('selected_candidates','selected_papers') for c in result[k])
+    id_of=lambda d:next(k for k,n in facts['nodes'].items() if d in n['aliases'])
+    edge_set={(x['source'],x['target']) for x in facts['edges']}
+    assert {(id_of(seed),id_of(ref)),(id_of(citer),id_of(seed)),(id_of(dat),id_of(seed)),(id_of(ref),id_of(dat)),(id_of('10.99999/v6.scopus'),id_of(ref))}<=edge_set
+    assert id_of(pre)==id_of(journal) and id_of(supplement)!=id_of(pre)
+    assert all(id_of(supplement) not in pair for pair in edge_set)
+    assert facts['nodes'][id_of(journal)]['authors'] and facts['nodes'][id_of(journal)]['year']
+    assert facts['nodes'][id_of(dat)]['title']=='DataCite model paper'
+    assert any(v['year']==2021 for v in facts['nodes'][id_of(journal)]['versions'])
+    # Independent CLI transaction: empty finalize cannot satisfy engagement;
+    # then contract overrides alone resolve the required fields and promote.
+    import shutil
+    override_work=root/'override-only-work';override_out=root/'override-only-output'
+    shutil.copytree(work,override_work);shutil.copytree(out,override_out)
+    override_file=override_work/'review.json'
+    args=['--case',str(case_path),'--work',str(override_work),'--output',str(override_out)]
+    apply_cmd=[sys.executable,'-I','-X','utf8',str(Path(__file__).with_name('tracer_sdk.py')),'apply',*args,'--reviews',str(override_file)]
+    audit_cmd=[sys.executable,'-I','-X','utf8',str(Path(__file__).with_name('audit_output.py')),*args]
+    write(override_file,{})
+    subprocess.run(apply_cmd,check=True,capture_output=True)
+    subprocess.run(audit_cmd,check=True,capture_output=True)
+    empty_report=read(override_work/'audit_report.json')
+    assert empty_report['valid'] and not empty_report['has_agent_input'] and not empty_report['completion_ready']
+    assert read(override_out/'result.json')['status']=='partial'
+    write(override_file,{'reviews':{},'contract_overrides':{'bespoke_analysis':'Source-backed synthetic analysis.','count':0}})
+    subprocess.run(apply_cmd,check=True,capture_output=True)
+    subprocess.run(audit_cmd,check=True,capture_output=True)
+    override_report=read(override_work/'audit_report.json')
+    assert override_report['valid'] and override_report['has_agent_input'] and override_report['completion_ready']
+    assert read(override_out/'result.json')['status']=='success'
+    assert not override_report['unmapped_required_paths'] and read(override_work/'applied_reviews.json')['reviews']=={}
+    sdk=WorkspaceSDK(work,out,case_path);review=work/'review.json'
+    write(review,{'reviews':{id_of(ref):{'reason':'Reviewed synthetic foundational method.'},id_of(seed):{'reason':'Reviewed source seed PDF.'}}})
+    sdk.apply(review)
+    report=read(work/'audit_report.json')
+    assert report['valid'] and not report['completion_ready'] and read(out/'result.json')['status']=='partial'
+    assert not report['unreviewed_pdf_files']
+    write(review,{'contract_overrides':{'bespoke_analysis':'A source-backed synthetic comparison.','count':0}})
+    sdk.apply(review);result=read(out/'result.json');report=read(work/'audit_report.json')
+    assert report['valid'] and report['completion_ready'] and result['status']=='success' and result['count']==0
+    assert not report['unmapped_required_paths'] and 'Completion ready: True' in (work/'review_brief.md').read_text(encoding='utf8')
+    isolated={**facts,'edges':[edge for edge in facts['edges'] if id_of(seed) not in (edge['source'],edge['target'])]}
+    isolated_meta={}
+    draft=synthesize_contract_draft(case,schema,isolated,e,reviews={id_of(seed):{'reason':'Reviewed'}},overrides={'bespoke_analysis':'Limited trace','count':0},finalized=True,synthesis_meta=isolated_meta)
+    assert draft['status']=='partial' and not isolated_meta['completion_ready']
+    rendered_report=(out/'report.md').read_text(encoding='utf8')
+    skill=(Path(__file__).resolve().parent.parent/'SKILL.md').read_text(encoding='utf8')
+    assert 'cites' in rendered_report and 'Stop reason' in rendered_report
+    assert '\u2014' in rendered_report
+    assert '\u79bb\u7ebf\u5f15\u6587\u8ffd\u8e2a\u3001\u7248\u672c\u6d88\u6b67\u3001\u79d1\u5b66\u5ba1\u9605\u3001\u589e\u91cf\u5bfc\u5165\u6838\u5bf9\u4e0e\u7cbe\u786e\u5951\u7ea6\u7ec4\u88c5\u3002' in skill
+    assert all('??' not in text and ' ? ' not in text for text in (skill,rendered_report))
+    sdk.save_result({**result,'status':'partial'})
+    assert read(out/'result.json')['status']=='partial'
+    before=(out/'result.json').read_bytes()
+    write(review,{'contract_overrides':{'count':'invalid'}})
+    try:sdk.apply(review)
+    except SystemExit as exc:assert exc.code==1
+    else:raise AssertionError('Invalid contract accepted')
+    assert not read(work/'audit_report.json')['valid'] and (out/'result.json').read_bytes()==before
+    # Exact source pointer is checked for quote, even when the quote exists elsewhere.
+    patch={'add_verified_edges':[{'citing':seed,'cited':ref,'file':'records.json','locator':'/message/items/2','verbatim_quote':json.dumps(records[0],ensure_ascii=False)}]}
+    try:apply_updates(facts,e,patch,work,inp)
+    except ValueError as exc:assert 'Quote not verified' in str(exc)
+    else:raise AssertionError('Wrong JSON record accepted')
+    patch['add_verified_edges'][0]['locator']='$.message.items[0]'
+    updated_facts=apply_updates(facts,e,patch,work,inp)
+    updated_meta={}
+    permissive_case={**case,'output_contract':{'type':'object'}}
+    updated_result=synthesize_contract_draft(permissive_case,contract(permissive_case),updated_facts,e,finalized=True,synthesis_meta=updated_meta)
+    assert updated_facts['update_history'] and updated_meta['has_agent_input'] and updated_meta['completion_ready'] and updated_result['status']=='success'
+    # Bibliographic DOI retains author/year/title; standalone parsed reference can
+    # be resolved by pass 2 and the cluster must contain the remapped member.
+    loader=Loader(inp,work=work)
+    loader.pdf_pages('fixture.pdf',['Synthetic calibration paper\nAda Vale\n2024\nAbstract: Calibration.\nReferences\n[1] Stone, L. (1999). Older independent foundational algorithm. '+ref])
+    rawref=next(n for n in loader.nodes.values() if n['doi']==ref)
+    assert rawref['title'] and rawref['authors'] and rawref['year']==1999
+    loader=Loader(inp,work=work)
+    loader.node({'DOI':ref,'title':'Older independent foundational algorithm','authors':['Lee Stone'],'year':1999},loader.anchor('a.json','/0'))
+    loader.node({'unstructured':'Stone, L. (1999). Older independent foundational algorithm.'},loader.anchor('b.json','/reference/0'))
+    raw=resolve({'nodes':list(loader.nodes.values()),'edges':[],'imports':[],'files':[],'issues':[]},{})
+    assert len(raw['nodes'])==1 and len(raw['identity_clusters'][0]['members'])==2
+    # Canonical metadata must backfill from a weaker, exact-identifier record.
+    loader=Loader(inp,work=work)
+    loader.node({'doi':ref,'title':'Older independent foundational algorithm','type':'journal-article'},loader.anchor('a.json','/0'))
+    loader.node({'doi':ref,'title':'Older independent foundational algorithm','authors':['Lee Stone'],'year':1999},loader.anchor('b.json','/0'))
+    raw=resolve({'nodes':list(loader.nodes.values()),'edges':[],'imports':[],'files':[],'issues':[]},{})
+    node=next(iter(raw['nodes'].values()))
+    assert node['year']==1999 and node['authors']==['Lee Stone'] and node['field_sources']['year']['file']=='b.json'
+    # A merged canonical edge may have both structured and PDF raw endpoints.
+    versions=lambda d,r:{'doi':d,'raw_id':r,'identifiers':{}}
+    combo={'nodes':{'S':{'doi':'s','versions':[versions('s','s1'),versions('sp','s2')]},'T':{'doi':'t','versions':[versions('t','t1')]}},
+           'edges':[{'source':'S','target':'T','evidence':[{'file':'a.json','locator':'/0'},{'file':'a.pdf','locator':'page:1'}],
+                     'raw_pairs':[['s2','t1'],['s1','t1']], 'raw_support':[{'pair':['s2','t1'],'evidence':[{'file':'a.json','locator':'/0'}]},{'pair':['s1','t1'],'evidence':[{'file':'a.pdf','locator':'page:1'}]}]}]}
+    counts=compute_tracking_ablation(combo,{'seeds':[{'id':'S'}],'traces':[{'layers':[{}]}]})
+    assert counts['stage_1hop_structured']['works']==0 and counts['pdf_and_unstructured_gain']['works']==1
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         v5_regression(Path(tmp))
+        v6_regression(Path(tmp))
         root=Path(tmp);inp=root/"input";work=root/"work";out=root/"output";inp.mkdir()
         v4_regression(root)
         release_regression(root)

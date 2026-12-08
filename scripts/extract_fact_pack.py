@@ -91,6 +91,17 @@ def parse_unstructured_ref(text):
     if len(tokens(tail)-STOP)>=3 and (year or author):result.update(title=tail,title_from_reference=True)
     return result
 def metadata(d):
+    # Publisher and DataCite metadata aliases retain actual source anchors.
+    d=dict(d)
+    for target, aliases in {"title":("dc:title",),"doi":("prism:doi",),"authors":("creators","dc:creator"),"year":("prism:coverDate",),"venue":("prism:publicationName",),"abstract":("dc:description",)}.items():
+        if not get(d,target):
+            value=get(d,*aliases)
+            if value:d[target]=value
+    if not get(d,"title") and isinstance(d.get("titles"),list):
+        d["title"]=next((x.get("title") for x in d["titles"] if isinstance(x,dict) and x.get("title")),"")
+    if not get(d,"abstract") and isinstance(d.get("descriptions"),list):
+        d["abstract"]=next((x.get("description") for x in d["descriptions"] if isinstance(x,dict) and x.get("description")),"")
+    if not get(d,"type") and isinstance(d.get("types"),dict):d["type"]=get(d["types"],"resourceTypeGeneral","resourceType")
     ref=one(get(d,"unstructured","reference_text","raw_reference","citation_text"))
     parsed=parse_unstructured_ref(ref) if ref else {}
     d={**parsed,**{k:v for k,v in d.items() if v not in (None,"",[],{})}}
@@ -103,7 +114,7 @@ def metadata(d):
     di=doi(get(d,"DOI","doi","doi_url","paper_doi","work_doi","article_doi") or ext.get("DOI") or ids.get("doi") or get(d,"unstructured","reference_text"))
     title=one(get(d,"title","display_name","articleTitle","article_title","article-title","paper_title","name"))
     a=get(d,"author","authors","authorList","authorString","authorships")
-    if isinstance(a,dict): a=a.get("author",[])
+    if isinstance(a,dict): a=a.get("author",[a])
     if isinstance(a,str) and " and " in a:a=[x.strip() for x in a.split(" and ")]
     if isinstance(a,str): a=[re.sub(r"^(.+?)\s+([A-Z][A-Z. -]*)$",r"\2 \1",x.strip()) for x in re.split(r";|,\s*(?=[A-Z])",a)]
     authors=[]; institutions=[]
@@ -111,9 +122,10 @@ def metadata(d):
         for x in a:
             if isinstance(x,dict):
                 if isinstance(x.get("author"),dict): name=one(x["author"])
-                else: name=one(get(x,"name","display_name","fullName")) or " ".join(str(x.get(k,"")) for k in ("given","family")).strip()
+                else: name=one(get(x,"name","display_name","fullName","ce:indexed-name","$")) or " ".join(str(x.get(k,"")) for k in ("given","family")).strip() or " ".join(str(x.get(k,"")) for k in ("givenName","familyName")).strip()
                 if not name: name=one(get(x,"lastName","surname"))
-                for inst in x.get("affiliation",x.get("institutions",[])) or []:
+                aff=x.get("affiliation",x.get("institutions",[])) or []
+                for inst in aff if isinstance(aff,list) else [aff]:
                     if one(inst): institutions.append(one(inst))
             else: name=one(x)
             if name: authors.append(name)
@@ -148,7 +160,7 @@ def metadata(d):
             "abstract":one(get(d,"abstract","abstractText","description"))[:2500],
             "reference_text":one(get(d,"unstructured","reference_text","raw_reference","citation_text"))[:500],
             "citation_count":next((d[k] for k in ("is-referenced-by-count","citedByCount","cited_by_count","citationCount") if k in d and d[k] is not None),None),
-            "relations":d.get("relation",d.get("relations",{})),
+            "relations":d.get("relation",d.get("relations",{})), "related_identifiers":d.get("relatedIdentifiers",d.get("related_identifiers",[])),
             "flags": [k for k in ("is_retracted","retracted","isRetracted") if d.get(k) is True]}
 
 def parse_extra(text, ext):
@@ -295,6 +307,8 @@ class Loader:
         if m["doi"] or (m["title"] and ("name" not in d or any(k in d for k in ("title","year","authors","id","doi","DOI","display_name")))) or m["identifiers"] or (m["raw_id"] and any(k in d for k in ("reference","references","cited_by","citedBy","citations","citing_works","citing_papers","incoming_citations","incoming","outgoing","referenceList","citationList","referenced_works","authors","year","import_status","imported","already_imported","in_library","local_status","is_imported","import_state","library_status"))):
             n=self.node(d,a)
         owner=n or owner
+        if not owner and isinstance(d.get("coredata"),dict):
+            owner=self.node(d["coredata"],self.anchor(file,pointer(p,"coredata")),False)
         # Explicit owner identifiers on response wrappers, not filename inference.
         if not owner:
             request=d.get("request")
@@ -330,8 +344,50 @@ class Loader:
                     ev=self.anchor(file,pointer(pointer(p,ident),i))
                     self.pending.append((item,ident,ev,"cites") if direction=="incoming" else (ident,item,ev,"cites" if direction=="outgoing" else "undirected_or_ambiguous"))
             return
+        def related_endpoint(item):
+            if isinstance(item,dict):
+                ident=get(item,"relatedIdentifier","related_identifier","id","DOI","doi")
+                kind=str(get(item,"relatedIdentifierType","related_identifier_type","id-type")).lower()
+                if ident and kind in ("pmid","pmcid","arxiv","openalex"):return {kind:ident}
+                return ident or item
+            return item
+        def relation_target(kind,item,loc):
+            key=re.sub(r"[^a-z]","",kind.lower())
+            target=self.endpoint(related_endpoint(item),self.anchor(file,loc))
+            if key in ("cites","references"):self.edge(owner,target,self.anchor(file,loc))
+            elif key in ("iscitedby","isreferencedby"):self.edge(target,owner,self.anchor(file,loc))
         for k,v in d.items():
             sub=pointer(p,k)
+            if owner and k in ("relation","relations") and isinstance(v,dict):
+                for kind,items in v.items():
+                    for i,item in enumerate(items if isinstance(items,list) else [items]):
+                        loc=pointer(sub,kind)
+                        relation_target(kind,item,pointer(loc,i) if isinstance(items,list) else loc)
+                continue
+            if owner and k in ("relatedIdentifiers","related_identifiers") and isinstance(v,list):
+                for i,item in enumerate(v):
+                    if isinstance(item,dict):relation_target(str(get(item,"relationType","relation_type")),item,pointer(sub,i))
+                continue
+            if owner and k=="bibrecord" and isinstance(v,dict):
+                tail=v.get("tail",{}); bib=tail.get("bibliography",{}) if isinstance(tail,dict) else {}
+                refs=bib.get("reference",[]) if isinstance(bib,dict) else []
+                for i,ref in enumerate(refs if isinstance(refs,list) else [refs]):
+                    if not isinstance(ref,dict):continue
+                    info=ref.get("ref-info",{}) or {}
+                    raw=one(get(ref,"ref-fulltext","refFulltext"))
+                    title=info.get("ref-title",{}) if isinstance(info,dict) else {}
+                    if isinstance(title,dict):title=get(title,"ref-titletext","title")
+                    rec={"unstructured":raw,"title":one(title),"doi":doi(json.dumps(info,ensure_ascii=False)) or doi(raw)}
+                    if isinstance(info,dict):
+                        year=info.get('ref-publicationyear',{})
+                        rec['year']=get(year,'@first','@year','year') if isinstance(year,dict) else year
+                        authors=info.get('ref-authors',{})
+                        authors=authors.get('author',[]) if isinstance(authors,dict) else authors
+                        rec['authors']=[one(get(a,'ce:indexed-name','ce:surname','surname','name')) for a in (authors if isinstance(authors,list) else [authors]) if isinstance(a,dict)]
+                    loc=pointer(pointer(pointer(sub,"tail"),"bibliography"),"reference")
+                    ev=self.anchor(file,pointer(loc,i) if isinstance(refs,list) else loc)
+                    self.edge(owner,self.node(rec,ev),ev)
+                continue
             if k in ("nodes","works") and isinstance(v,dict):
                 for ident,item in v.items():
                     if isinstance(item,dict):
@@ -395,8 +451,8 @@ class Loader:
                     ident=self.endpoint(item,ev)
                     self.imports.append({"id":ident,"record":record,"source":ev})
                 continue
-            if k in ("author","authors","authorList","authorships","affiliation","institutions","relation","relations","ids","externalIds","journal","container-title","abstract","abstractText","license","funder"):continue
-            if isinstance(v,(list,dict)): self.walk(v,file,sub,owner if k in ("message","resultList","response","data") else None)
+            if k in ("author","authors","authorList","authorships","creators","titles","descriptions","affiliation","institutions","relation","relations","relatedIdentifiers","related_identifiers","ids","externalIds","journal","container-title","abstract","abstractText","license","funder"):continue
+            if isinstance(v,(list,dict)): self.walk(v,file,sub,owner if k in ("message","resultList","response","data","attributes") else None)
         '# Explicit import states only, independent of citation counts.'
         if any(k in d for k in ("import_status","imported","already_imported","in_library","local_status","is_imported","import_state","library_status")):
             self.imports.append({"id":n,"record":{k:d[k] for k in ("import_status","imported","already_imported","in_library","local_status","is_imported","import_state","library_status") if k in d},"source":a})
@@ -618,8 +674,8 @@ class Loader:
             for key,pat in (("arxiv",r"arXiv:\s*(\d{4}\.\d{4,5}(?:v\d+)?)"),("pmid",r"PMID[:\s]+(\d+)"),("pmcid",r"\b(PMC\d+)\b")):
                 m=re.search(pat,excerpt,re.I)
                 if m:explicit[key]=m.group(1).lower()
-            if len(ids)==1:target=self.node({"doi":ids[0],**explicit},ev)
-            elif not ids and explicit:target=self.node(explicit,ev)
+            if len(ids)==1:target=self.node({"doi":ids[0],"unstructured":stripped,**explicit},ev)
+            elif not ids and explicit:target=self.node({"unstructured":stripped,**explicit},ev)
             elif not ids:target=self.node({"unstructured":stripped},ev)
             if target:
                 context=context_for(int(label.group(1) or label.group(2)) if label else None,surname,year)
@@ -785,10 +841,16 @@ def relation_dois(n):
     rel=n.get("relations",{})
     if isinstance(rel,dict):
         for k,v in rel.items():
-            if k.lower().replace("_","-") in ("is-preprint-of","has-preprint","is-version-of","has-version","is-identical-to","is-manuscript-of"):
+            if k.lower().replace("_","-") in ("is-preprint-of","has-preprint","is-version-of","has-version","is-identical-to","is-manuscript-of","is-new-version-of","is-previous-version-of"):
                 for x in v if isinstance(v,list) else [v]:
                     d=doi(x.get("id","") if isinstance(x,dict) else x)
                     if d:result.add(d)
+    for item in n.get("related_identifiers",[]) or []:
+        if not isinstance(item,dict):continue
+        kind=re.sub(r"[^a-z]","",str(get(item,"relationType","relation_type")).lower())
+        if kind in ("isidenticalto","ispreprintof","haspreprint","isversionof","hasversion","isnewversionof","ispreviousversionof"):
+            d=doi(get(item,"relatedIdentifier","related_identifier"))
+            if d:result.add(d)
     return result
 def sequel_conflict(a,b):
     def number(value):
@@ -896,7 +958,8 @@ def resolve(raw,c):
         members=[nodes[k] for k in sorted(ids)]
         ranked=sorted(members,key=lambda n:(bool(n['title'] and not n['title_from_reference']),{'journal':5,'conference':4,'pdf_full':3,'unspecified':3,'preprint':2}.get(version(n),0),bool(n["doi"]),bool(n["title"]),len(n["authors"]),bool(n["year"])),reverse=True)
         best=ranked[0]
-        cid="doi:"+best["doi"] if best["doi"] else "work:"+digest("|".join(sorted(ids)))
+        preferred_doi=next((r["doi"] for r in ranked if r["doi"]),"")
+        cid="doi:"+preferred_doi if preferred_doi else "work:"+digest("|".join(sorted(ids)))
         if cid in canon:cid+=":"+digest("|".join(sorted(ids)))
         n={"id":cid,"canonical_work_id":cid}
         conflicts={}; n['field_sources']={}
@@ -905,7 +968,7 @@ def resolve(raw,c):
             for r in (sorted(ranked,key=lambda x:not any(a["file"].lower().endswith(".pdf") for a in x["sources"])) if field=="abstract" else ranked):
                 v=r[field]
                 if v not in (None,"",[]) and v not in vals:vals.append(v)
-            n[field]=(vals[0] if vals else None) if field in ('abstract','reference_text') else best[field]
+            n[field]=(vals[0] if vals else None) if field in ('abstract','reference_text') else best[field] if best[field] not in (None,"",[]) else vals[0] if vals else best[field]
             if n[field] not in (None,'',[]):n['field_sources'][field]=next(r['sources'][0] for r in ranked if r[field]==n[field])
             if len(vals)>1:conflicts[field]=vals if field!="abstract" else [v[:250] for v in vals]
         n["identifiers"]={k:v for r in reversed(ranked) for k,v in r["identifiers"].items()}
@@ -948,9 +1011,16 @@ def resolve(raw,c):
             canon[new]['sources']+= [a for a in canon[cid]['sources'] if a not in canon[new]['sources']]
             canon[new]['aliases']=sorted(set(canon[new]['aliases']+canon[cid]['aliases']))
             canon[new]['versions']+=canon[cid]['versions']
+            canon[new]['merge_evidence']+=canon[cid]['merge_evidence']
+            canon[new]['merge_evidence'].append({'rule':'reference or local identifier remap','members':[v['raw_id'] for v in canon[cid]['versions']], 'source':canon[cid]['sources'][0]})
+            for field in ('title','doi','authors','year','venue','type','citation_count'):
+                if canon[new][field] in (None,'',[]) and canon[cid][field] not in (None,'',[]):
+                    canon[new][field]=canon[cid][field]
+                    canon[new]['field_sources'][field]=canon[cid]['field_sources'][field]
         for k,v in list(mapping.items()):
             if v==cid:mapping[k]=new
         del canon[cid]
+    clusters=[{"canonical_work_id":cid,"members":n["versions"],"merge_evidence":n["merge_evidence"],"conflicts":n["conflicts"],"warnings":n["warnings"]} for cid,n in canon.items()]
     # Attach explicit notice relations without folding the notice into the work.
     for cid,n in canon.items():
         if not n['warnings']:continue

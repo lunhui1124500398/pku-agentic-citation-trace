@@ -25,9 +25,9 @@ def compute_tracking_ablation(facts, evidence):
         n=facts['nodes'][cid];version=n['versions'][0] if n['versions'] else None
         key=n['doi'] or (raw_to_version.get(version['raw_id']) if version else None)
         if key:start.add(key)
-    def pairs(items,canonical=False):
+    def pairs(items,canonical=False,structured_only=False):
         if canonical:return {(e['source'],e['target']) for e in items}
-        return {(raw_to_version[a],raw_to_version[b]) for e in items for a,b in e.get('raw_pairs',[]) if a in raw_to_version and b in raw_to_version}
+        return {(raw_to_version[a],raw_to_version[b]) for e in items for support in e.get('raw_support',[]) if any(not review(anchor) and (not structured_only or not unstructured(anchor)) for anchor in support['evidence']) for a,b in [support['pair']] if a in raw_to_version and b in raw_to_version}
     def reach(links,initial,hops):
         found=set()
         for s in initial:
@@ -38,8 +38,8 @@ def compute_tracking_ablation(facts, evidence):
                 found|=seen
         return found-initial
     def mapped(keys):return {version_to_work[k] for k in keys if k in version_to_work}-seeds
-    baseline=mapped(reach(pairs(structured),start,1))
-    multi=mapped(reach(pairs(structured),start,limit))|baseline
+    baseline=mapped(reach(pairs(structured,structured_only=True),start,1))
+    multi=mapped(reach(pairs(structured,structured_only=True),start,limit))|baseline
     unstructured_works=mapped(reach(pairs(original),start,limit))|multi
     canonical=reach(pairs(original,True),seeds,limit)|unstructured_works
     recovered=[e for e in original if e not in structured]

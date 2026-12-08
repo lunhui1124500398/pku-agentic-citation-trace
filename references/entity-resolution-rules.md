@@ -1,0 +1,8 @@
+# Identity resolution rules
+
+1. Normalize DOI, global PMID/PMCID/arXiv/OpenAlex IDs, and Unicode titles. Opaque IDs are scoped to the source. Compare titles, author surnames, publication years, and conflicting identifiers.
+2. Exact global identifiers or explicit compatible version relations can establish identity. Crossref and DataCite version relations provide merge evidence, while citation relations remain directed edges. Supplements and notices remain independent works.
+3. For fuzzy preprint-to-publication matches, require the same first-author surname, compatible versions and years within two years, plus exact/main title or strong content-token overlap. Distinct formal DOIs require compatible version type or explicit evidence. Group consistency guards against transitive merges.
+4. Publication metadata follows the preferred record, with missing fields backfilled from the strongest observed member and field_sources recorded. Preserve versions, conflicts, aliases, sources and merge rules. Pass-two reference remaps update cluster membership and provenance. Unresolved references retain their own source-bound nodes where appropriate.
+5. PDF bibliography entries preserve parsed author, year and title alongside identifiers. Heuristic title/author parsing and metadata discrepancies need inspection. Retraction, correction and supplement notices are separately flagged. A nearby notice does not prove a paper was retracted.
+6. Canonical IDs are local DOI-based identifiers or deterministic hashes. Verified graph updates check source anchors and quote support; splitting requires member-level edge/import attribution. Organizer-local import states depend on explicit records only; conflicts remain visible.

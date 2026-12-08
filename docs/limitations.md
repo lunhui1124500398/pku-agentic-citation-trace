@@ -16,8 +16,10 @@ YAML extraction handles simple mappings, lists and scalar values. HTML extractio
 
 ## Contracts and audit
 
-The validator implements common JSON Schema assertions and local references. Unfamiliar constraints or missing evidence can prevent automatic satisfaction. Step 1 publishes a best-effort checkpoint with exact audit errors for repair before submission. Subsequent SDK updates require a passing audit and preserve the previous result on rejection.
+The validator implements common JSON Schema assertions and local references. Unfamiliar constraints or missing evidence can prevent automatic satisfaction. Step 1 publishes a best-effort checkpoint with exact audit errors for repair before submission. Subsequent SDK updates publish any structurally and factually valid partial. Rejected audits preserve the previous result with diagnostics. Completion readiness is distinct from validity, and is independent of advisory unreviewed-PDF/core warnings.
 
 The auditor checks grounded IDs, citation orientation, hop continuity, anchors, import claims and recognizable overclaim patterns. Generic forward/backward labels allow both traversal conventions. Explicit edge orientation remains strict. Uncertain non-page locators produce warnings. Free-text scientific assertions require verification against available evidence.
 
 Public development metrics describe fixed snapshot-relative structural discovery. Hidden-case performance and official scores require the official evaluation.
+
+Automatic output compaction uses a 340,000-byte target and prioritizes sources, lifecycle fields, diagnostics and evidence before larger graph arrays. Exceptionally large permissive contracts may omit redundant top-level arrays; full facts, provenance and paths remain in work and the edge sidecar. Case-required arrays are retained. Source-missing values and unresolved contract placeholders have distinct provenance.

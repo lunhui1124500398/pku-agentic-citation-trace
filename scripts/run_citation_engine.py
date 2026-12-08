@@ -107,19 +107,23 @@ def analyze(graph,seeds,c):
         direct|=out[s]|inc[s]
         for direction,adjset in (("backward",out),("forward",inc)):
             visited={s};front={s};layers=[];reason="max_hops"
-            for hop in range(1,max(1,min(4,int(c["max_hops"])))+1):
+            hop_limit=max(1,min(4,int(c["max_hops"])))
+            for hop in range(1,hop_limit+1):
                 all_new={n for k in front for n in adjset[k]}-visited
                 ordered=sorted(all_new,key=lambda k:(-sim(k,s),k))
-                accepted=[k for k in ordered if hop==1 or sim(k,s)>=c["branch_similarity"] or not nodes[k].get("title")]
-                deprioritized=[k for k in ordered if k not in accepted or not nodes[k].get('title')]
-                layers.append({"hop":hop,"seen":len(all_new),"accepted":ordered,"core_accepted":[k for k in ordered if k not in deprioritized],"low_signal_deprioritized":deprioritized,"accepted_ratio":len(accepted)/len(all_new) if all_new else 0})
+                # Retain low-overlap titled works; stubs without further edges need no expansion.
+                expanded=[k for k in ordered if (nodes[k].get('title') or '').strip() or adjset[k]]
+                deferred=[k for k in ordered if k not in expanded]
+                deprioritized=[k for k in ordered if not (nodes[k].get('title') or '').strip() or sim(k,s)<c['branch_similarity']]
+                layers.append({"hop":hop,"seen":len(all_new),"accepted":ordered,"core_accepted":[k for k in ordered if k not in deprioritized],"low_signal_deprioritized":deprioritized,"accepted_ratio":1.0 if all_new else 0,"expanded_works":expanded if hop<hop_limit else [],"untitled_stubs_not_expanded":deferred,"untitled_stubs_deferred":deferred})
                 for k in ordered:
                     depth[k]=min(depth.get(k,999),hop)
                     directions[k].add(direction)
                     if direction=="backward":roles[k].add("Foundational candidate" if hop>1 or len(inc[k])>=2 else "Method/Data reference candidate")
                     else:roles[k].add("Direct citing follow-up" if hop==1 else "Multi-hop frontier candidate")
                 if not all_new:reason="local_graph_boundary";break
-                visited.update(all_new);front=all_new
+                visited.update(all_new);front=set(expanded)
+                if not front and hop<hop_limit:reason="local_graph_boundary";break
             traces.append({"seed":s,"direction":direction,"layers":layers,"stop_reason":reason,"scope":"retained offline graph only"})
     # Mixed path BFS; shortest, tie-break more corroborated edges then lexical IDs.
     paths={}; directed_paths=[]; mixed_paths=[]
@@ -156,7 +160,7 @@ def analyze(graph,seeds,c):
         if not best and k not in pdf_owners:continue
         if not best:best={"co_citation_jaccard":0,"coupling_jaccard":0,"term_similarity":0,"co_citation_count":0,"coupling_count":0,"shared_author_surnames":[],"shared_institutions":[]}
         P={1:1,2:.6,3:.36,4:.22}.get(depth.get(k),.25 if k in paths else 0)
-        T=best['term_similarity']; G=(best['co_citation_jaccard']+best['coupling_jaccard'])/2
+        T=best['term_similarity']; co,bc=best['co_citation_jaccard'],best['coupling_jaccard']; G=min(1.0,max(co,bc)+.35*min(co,bc))
         C=.5*bool(k in pdf_owners or n['title'] and (n['authors'] or n['abstract'] or n['year']))+.3*any(h['contexts'] for h in paths.get(k,{}).get('hops',[]))+.2*(len({a['file'] for a in n['sources']})>=2)
         score=max(0,.35*P+.25*T+.20*G+.20*C-(.25 if not n['title'] else 0))
         if k not in depth and k not in pdf_owners and not (best["co_citation_count"] or best["coupling_count"] or T>=c.get('parallel_similarity',.22) and (best['shared_author_surnames'] or best['shared_institutions'])):continue
@@ -166,6 +170,11 @@ def analyze(graph,seeds,c):
         if k in direct and any(k in inc[s] for s in seeds) and n["year"] and seedyears and n["year"]>=min(seedyears):roles[k].add("Recent frontier candidate")
         if not roles[k]:roles[k].add("Local PDF candidate" if k in pdf_owners else "Related candidate")
         candidates.append({"id":k,"title":n["title"],"year":n["year"],"score":round(score,5),"signals":signals,"roles":sorted(roles[k]),"hop":depth.get(k),"path_length":paths[k]["length"] if k in paths else None,"direction":"both" if len(directions[k])==2 else next(iter(directions[k]),"mixed" if k in paths else "parallel"),"direct_citation":k in direct,"import_status":imported[k]["status"],"warnings":n["warnings"]})
+    preferred=preferred_paths({'directed_paths':directed_paths,'paths':mixed_paths})
+    for row in candidates:
+        path=preferred.get(row['id'])
+        row['path']={**path,'hops':[{**h,'evidence':h['evidence'][:2],'contexts':h['contexts'][:1]} for h in path['hops']]} if path else None
+        row['path_length']=path['length'] if path else None
     candidates.sort(key=lambda x:(bool(x["warnings"]),not bool(x['title']),-x["score"],x["id"]))
     for i,n in enumerate(candidates,1):n["rank"]=i;n["short_id"]=f"C{i}"
     return {"seeds":[{"id":s,"title":nodes[s]["title"],"short_id":f"S{i}"} for i,s in enumerate(seeds,1)],"ambiguous_connections":graph["ambiguous_edges"],"candidates":candidates,"traces":traces,"paths":mixed_paths,"directed_paths":directed_paths,"roles":{k:sorted(v) for k,v in roles.items()},"network_summary":{"nodes":len(nodes),"directed_edges":sum(e["relation"]=="cites" for e in graph["edges"]),"ambiguous_edges":len(graph["ambiguous_edges"]),"seed_count":len(seeds),"candidate_count":len(candidates),"coverage":"local retained graph only; absence is not proof of no citations"}}
@@ -231,6 +240,61 @@ def preferred_paths(evidence):
         paths.setdefault(path["target"],path)
     return paths
 
+def write_review_brief(work,graph,evidence,meta=None):
+    paths=preferred_paths(evidence)
+    names={x['id']:x['short_id'] for x in evidence['seeds']+evidence['candidates']}
+    core=evidence['candidates'][:10]+[c for c in evidence['candidates'][10:] if c['id'] in {p['owner'] for p in graph['pdf_digest']}]
+    unresolved=evidence.get('unresolved_seeds',[])
+    def clip(row,limit):
+        data=row.encode('utf-8')
+        return row if len(data)<=limit else data[:max(0,limit-3)].decode('utf-8','ignore')+'...'
+    def byte_count(items):return sum(len(row.encode('utf-8'))+1 for row in items)
+    diagnostics=graph.get('extraction_diagnostics',{})
+    empty=diagnostics.get('empty_files',[])
+    unmapped=diagnostics.get('unprocessed_keys',{})
+    meta=meta or {}
+    review_lines=['# Review brief','## Action Checklist',f"- Completion ready: {meta.get('completion_ready',False)}",'### Unmapped required contract paths (use contract_overrides or WorkspaceSDK)']
+    pending=[f"- {x['path']} | {x['type']} | {x['reason']}" for x in meta.get('unmapped_required_paths',[])]
+    if byte_count(pending)>2400:
+        visible=[]
+        for row in pending:
+            if byte_count(visible)+len(row.encode('utf-8'))>2300:break
+            visible.append(row)
+        pending=visible+[f"- {len(pending)-len(visible)} additional paths in audit_report.json."]
+    review_lines.extend(pending or ['- none'])
+    review_lines.append('### Unreviewed local PDFs')
+    review_lines.extend([f"- {x['short_id']} | {x['file']} | {x['text_file']} | {x['title'][:85]}" for x in meta.get('unreviewed_pdf_files',[])] or ['- none'])
+    review_lines.extend(['### Unreviewed top core candidates',', '.join(meta.get('unreviewed_core_ids',[])) or 'none','Read case.json, task.md and targeted PDF pages. See audit_report.json for complete checklist.','## Review template','```json','{"verified_updates":{},"reviews":{},"contract_overrides":{},"uncertainty_notes":[]}', '```','## Contract',clip(graph['contract_summary'],600),'## Extraction coverage'])
+    review_lines.append(clip(f"- Empty files ({len(empty)}): "+(', '.join(empty) or 'none'),300))
+    review_lines.append(clip(f"- Unmapped top-level keys ({len(unmapped)} files): "+('; '.join(f"{file}: {', '.join(keys)}" for file,keys in unmapped.items()) or 'none'),350))
+    samples=[(file,line) for file,lines in diagnostics.get('unresolved_pdf_references',{}).items() for line in lines][:3]
+    review_lines.extend(clip(f"- Unresolved PDF reference: {file} | {line}",220) for file,line in samples)
+    review_lines.extend([clip(f"Unresolved seeds: {unresolved}",200),f"Label discrepancies: {len(graph['pdf_label_discrepancies'])}; ambiguous version pairs: {len(graph.get('ambiguous_identity_pairs',[]))}. See facts.json for complete diagnostics."])
+    review_lines.extend(clip(f"- {d['file']} vs {d['metadata_file']} ({', '.join(d['fields'])}): PDF {d.get('pdf_title')} | {d.get('pdf_year')} | {d.get('pdf_doi')}; metadata {d.get('metadata_title')} | {d.get('metadata_year')} | {d.get('metadata_doi')}",400) for d in graph['pdf_label_discrepancies'][:3])
+    review_lines.extend(f"- Ambiguous versions: {p['left']} / {p['right']}" for p in graph.get('ambiguous_identity_pairs',[])[:3])
+    seed_rows=[f"- {s['short_id']} {s['title']} | {s['id']}" for s in evidence['seeds']]
+    pdf_rows=[]
+    for d in graph['pdf_digest']:
+        pdf_rows.append(f"- {names.get(d['owner'],'?')} {d['file']} | {d['text_file']} | {d['page_count']} pages | {d['year']} | {d['doi']} | {graph['local_import_state'].get(d['owner'],{}).get('status')} | {d['title'][:85]} | {(d['abstract'] or d['body_preview'])[:100]}")
+    candidate_rows=[]
+    for c in core:
+        path=paths.get(c['id'],{});hops=path.get('hops',[])
+        route=names.get(path.get('seed'),'')+''.join((' -> ' if h['traversal']=='forward_edge' else ' <- ')+names.get(h['to'],h['to']) for h in hops)
+        quote=next((a['excerpt'] for h in hops for a in h['contexts'] if a.get('excerpt')),'')
+        links=[p['text_file'] for p in graph['pdf_digest'] if p['owner']==c['id']]
+        node=graph['nodes'][c['id']]
+        candidate_rows.append(f"- {c['short_id']} {(c['title'] or c['id'])[:75]} | {route or c['direction']} | co={max((s['co_citation_count'] for s in c['signals']),default=0)} coupling={max((s['coupling_count'] for s in c['signals']),default=0)} | {c['import_status']} | flags={c['warnings']} conflicts={list(node['conflicts'])} | {' '.join(links)} | {quote[:120]}")
+    review_lines+=['## Seeds']+seed_rows+['## ALL local PDFs']
+    budget=8050-byte_count(review_lines)-len('## Ranked candidates\n')-max(0,len(candidate_rows))*35
+    # Preserve all PDF rows before assigning the remaining space to candidates.
+    if byte_count(pdf_rows)>budget:
+        pdf_rows=[clip(row,max(4,budget//max(1,len(pdf_rows))-1)) for row in pdf_rows]
+    review_lines+=pdf_rows+['## Ranked candidates']
+    share=max(4,(8050-byte_count(review_lines))//max(1,len(candidate_rows))-1)
+    review_lines.extend(clip(row,share) for row in candidate_rows)
+    bounded_markdown(work/'review_brief.md',review_lines)
+
+
 def run(work, output, config_path=None, case=None, input_root=None, publish=True):
     graph=read(work/"facts.json")
     if graph is None:raise ValueError("Missing facts.json; run extraction first")
@@ -287,45 +351,11 @@ def run(work, output, config_path=None, case=None, input_root=None, publish=True
         text=row.encode("utf-8")
         clipped.append(row if len(text)<=room else text[:max(0,room-4)].decode("utf-8","ignore")+" ...")
     bounded_markdown(work/"citation_brief.md",header+clipped+tail)
-    def clip(row,limit):
-        data=row.encode('utf-8')
-        return row if len(data)<=limit else data[:max(0,limit-3)].decode('utf-8','ignore')+'...'
-    def byte_count(items):return sum(len(row.encode('utf-8'))+1 for row in items)
-    diagnostics=graph.get('extraction_diagnostics',{})
-    empty=diagnostics.get('empty_files',[])
-    unmapped=diagnostics.get('unprocessed_keys',{})
-    review_lines=['# Review brief','Read case.json, task.md and targeted PDF pages.','## Review template','```json','{"verified_updates":{},"reviews":{},"contract_overrides":{},"uncertainty_notes":[]}', '```','## Contract',clip(graph['contract_summary'],900),'## Extraction coverage']
-    review_lines.append(clip(f"- Empty files ({len(empty)}): "+(', '.join(empty) or 'none'),300))
-    review_lines.append(clip(f"- Unmapped top-level keys ({len(unmapped)} files): "+('; '.join(f"{file}: {', '.join(keys)}" for file,keys in unmapped.items()) or 'none'),350))
-    samples=[(file,line) for file,lines in diagnostics.get('unresolved_pdf_references',{}).items() for line in lines][:3]
-    review_lines.extend(clip(f"- Unresolved PDF reference: {file} | {line}",220) for file,line in samples)
-    review_lines.extend([clip(f"Unresolved seeds: {unresolved}",200),f"Label discrepancies: {len(graph['pdf_label_discrepancies'])}; ambiguous version pairs: {len(graph.get('ambiguous_identity_pairs',[]))}. See facts.json for complete diagnostics."])
-    review_lines.extend(clip(f"- {d['file']} vs {d['metadata_file']} ({', '.join(d['fields'])}): PDF {d.get('pdf_title')} | {d.get('pdf_year')} | {d.get('pdf_doi')}; metadata {d.get('metadata_title')} | {d.get('metadata_year')} | {d.get('metadata_doi')}",400) for d in graph['pdf_label_discrepancies'][:3])
-    review_lines.extend(f"- Ambiguous versions: {p['left']} / {p['right']}" for p in graph.get('ambiguous_identity_pairs',[])[:3])
-    seed_rows=[f"- {s['short_id']} {s['title']} | {s['id']}" for s in evidence['seeds']]
-    pdf_rows=[]
-    for d in graph['pdf_digest']:
-        pdf_rows.append(f"- {names.get(d['owner'],'?')} {d['file']} | {d['text_file']} | {d['page_count']} pages | {d['year']} | {d['doi']} | {graph['local_import_state'].get(d['owner'],{}).get('status')} | {d['title'][:85]} | {(d['abstract'] or d['body_preview'])[:100]}")
-    candidate_rows=[]
-    for c in core:
-        path=paths.get(c['id'],{});hops=path.get('hops',[])
-        route=names.get(path.get('seed'),'')+''.join((' -> ' if h['traversal']=='forward_edge' else ' <- ')+names.get(h['to'],h['to']) for h in hops)
-        quote=next((a['excerpt'] for h in hops for a in h['contexts'] if a.get('excerpt')),'')
-        links=[p['text_file'] for p in graph['pdf_digest'] if p['owner']==c['id']]
-        node=graph['nodes'][c['id']]
-        candidate_rows.append(f"- {c['short_id']} {(c['title'] or c['id'])[:75]} | {route or c['direction']} | co={max((s['co_citation_count'] for s in c['signals']),default=0)} coupling={max((s['coupling_count'] for s in c['signals']),default=0)} | {c['import_status']} | flags={c['warnings']} conflicts={list(node['conflicts'])} | {' '.join(links)} | {quote[:120]}")
-    review_lines+=['## Seeds']+seed_rows+['## ALL local PDFs']
-    budget=8050-byte_count(review_lines)-len('## Ranked candidates\n')-max(0,len(candidate_rows))*35
-    # Preserve all PDF rows before assigning the remaining space to candidates.
-    if byte_count(pdf_rows)>budget:
-        pdf_rows=[clip(row,max(4,budget//max(1,len(pdf_rows))-1)) for row in pdf_rows]
-    review_lines+=pdf_rows+['## Ranked candidates']
-    share=max(4,(8050-byte_count(review_lines))//max(1,len(candidate_rows))-1)
-    review_lines.extend(clip(row,share) for row in candidate_rows)
-    bounded_markdown(work/'review_brief.md',review_lines)
     if case is not None and publish:
         from contract_tools import publish_draft
         publish_draft(case,graph,evidence,work,output,input_root=input_root)
+    if publish:
+        write_review_brief(work,graph,evidence,read(work/'synthesis_meta.json',{}))
     if config.get('render_lineage') or case and ('diagram' in str(case).lower() or 'lineage.svg' in str(case).lower()):render_lineage(graph,evidence,work,output,'lineage.svg' in str(case).lower())
     return evidence
 
