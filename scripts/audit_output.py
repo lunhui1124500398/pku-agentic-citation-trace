@@ -11,7 +11,8 @@ import re
 import time
 from collections import defaultdict
 from contract_tools import read, write, contract, validate_schema
-from extract_fact_pack import DOI, doi, tokens, jaccard, fingerprint
+from extract_fact_pack import DOI, doi, tokens, jaccard, fingerprint, normalize_quote
+from verified_updates import source_path
 
 CANONICAL = re.compile(r"\bwork:[a-zA-Z0-9_-]+")
 TYPED_IDS = {
@@ -73,9 +74,9 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
             if tf.is_file():
                 raw=tf.read_text(encoding="utf-8",errors="replace")
                 for seg in re.finditer(r"\[page:(\d+)\]\s*\n(.*?)(?=\n\[page:\d+\]\s*\n|\Z)",raw,re.S):
-                    pages[int(seg.group(1))]=" ".join(seg.group(2).split()).casefold()
+                    pages[int(seg.group(1))]=seg.group(2)
             pdf_pages_cache[file]=pages
-        return pdf_pages_cache[file].get(page_num,"")
+        return normalize_quote(' '.join(pdf_pages_cache[file].get(i,'') for i in range(page_num-1,page_num+2)))
     def check_id(value,path,key=""):
         if not isinstance(value,(str,int)):return
         text=str(value)
@@ -124,11 +125,11 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
         elif not m and not observed and loc not in ("","/"):warn(path,"Unverified source locator")
         if "excerpt" in obj:
             ex=str(obj["excerpt"])
-            norm_ex=" ".join(ex.split()).casefold()
-            in_anchor=any(ex==a.get("excerpt") or (norm_ex and norm_ex in " ".join(str(a.get("excerpt","")).split()).casefold()) for a in observed)
+            norm_ex=normalize_quote(ex)
+            in_anchor=any(ex==a.get("excerpt") or (norm_ex and norm_ex in normalize_quote(a.get("excerpt",""))) for a in observed)
             in_page=bool(m and norm_ex and norm_ex in page_text(orig,int(m.group(1))))
             if not in_anchor and not in_page:
-                source=Path(input_root or '/input')/orig
+                source=source_path(orig,work_dir,input_root)
                 try:
                     raw=source.read_text(encoding='utf-8-sig') if not m and source.is_file() else ''
                     if loc.startswith('/') and raw and source.suffix=='.json':
@@ -136,7 +137,7 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
                         for p in loc.strip('/').split('/') if loc!='/' else []:
                             p=p.replace('~1','/').replace('~0','~');obj=obj[int(p)] if isinstance(obj,list) else obj[p]
                         raw=json.dumps(obj,ensure_ascii=False)
-                    in_anchor=norm_ex in ' '.join(raw.split()).casefold()
+                    in_anchor=bool(norm_ex and norm_ex in normalize_quote(raw))
                 except (OSError,ValueError,KeyError,IndexError,TypeError):pass
                 if not in_anchor:fail(path,"Unverified source excerpt; use a paraphrase without an excerpt field or an observed quote")
     def pair_for(obj):
@@ -213,6 +214,8 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
         if "case_id" in result and result["case_id"]!=case.get("case_id",case.get("id","unknown")):fail("$.case_id","Case ID mismatch")
         if isinstance(result.get("status"),str) and result["status"].lower() not in ("success","complete","completed","ok","done","partial","incomplete","partial_success","failed","error","blocked"):
             warn("$.status","Check that status represents an honest completion state")
+        if result.get('status') in ('success','complete','completed','ok','done') and evidence is not None and (not evidence.get('seeds') or not facts['edges'] or evidence.get('unresolved_seeds')):
+            fail('$.status','Completion requires resolved seeds and directed citation evidence')
         if result.get("status") in ("success","complete","completed") and (facts["warnings"] or facts.get("unresolved_seeds")) and not result.get("uncertainty"):
             warn("$.uncertainty","Extraction or seed uncertainty needs disclosure")
         walk(result)
@@ -221,6 +224,8 @@ def audit(result,case,facts,sidecar=None,evidence=None,size=0,report_exists=True
             if not re.search(r"discrepanc|mismatch|contradict|mislabel|wrong label|metadata conflict|label conflict|inconsisten|标签|冲突|不一致",text):
                 fail("$","Disclose PDF versus metadata/label discrepancies")
     if size>500000:fail("$","result.json exceeds 500 KB")
+    elif size>250000:warn("$","result.json exceeds 250 KB compact target")
+    elif size>=219900:warn("$","result.json exceeds the automatic draft size target")
     if sidecar is not None:
         try:
             def edge_set(items):return {(resolve(e['source']),resolve(e['target']),e['relation']) for e in items}

@@ -9,11 +9,16 @@ from contract_tools import read, write, contract, make_partial_skeleton, describ
 from pathlib import Path
 import xml.etree.ElementTree as ET
 import unicodedata
+from html.parser import HTMLParser
 from itertools import combinations
 
 def fingerprint(s):
     return " ".join(re.findall(r"[^\W_]+",unicodedata.normalize("NFKC",s or "").casefold()))
 def tokens(s): return set(fingerprint(s).split())
+def normalize_quote(s):
+    s=unicodedata.normalize('NFKC',str(s)).replace('\u00ad','')
+    s=s.translate(str.maketrans({'–':'-','—':'-','−':'-','‘':"'",'’':"'",'“':'"','”':'"'}))
+    return ' '.join(re.sub(r'([A-Za-z])-\s+([a-z])',r'\1\2',s).casefold().split())
 STOP={"the","of","a","an","in","and","for","to","with","on","by","from","using"}
 def jaccard(a,b): return len(a&b)/len(a|b) if a|b else 0.
 
@@ -145,10 +150,93 @@ def metadata(d):
             "citation_count":next((d[k] for k in ("is-referenced-by-count","citedByCount","cited_by_count","citationCount") if k in d and d[k] is not None),None),
             "relations":d.get("relation",d.get("relations",{})),
             "flags": [k for k in ("is_retracted","retracted","isRetracted") if d.get(k) is True]}
+
+def parse_extra(text, ext):
+    if ext in ('.yaml','.yml'):
+        def scalar(s):
+            s=s.strip()
+            try:return json.loads(s)
+            except ValueError:
+                if s.startswith('[') and s.endswith(']'):return [scalar(v) for v in s[1:-1].split(',') if v.strip()]
+                return s.strip("'\"")
+        rows=[(len(line)-len(line.lstrip()),line.strip()) for line in text.splitlines() if line.strip() and not line.lstrip().startswith(('#','---'))]
+        def block(i,indent):
+            seq=rows[i][1]=='-' or rows[i][1].startswith('- '); obj=[] if seq else {}
+            while i<len(rows) and rows[i][0]==indent:
+                value=rows[i][1]
+                if seq and value!='-' and not value.startswith('- '):break
+                i+=1
+                if seq:
+                    value=value[2:].strip()
+                    if not value and i<len(rows) and rows[i][0]>indent:item,i=block(i,rows[i][0])
+                    elif re.match(r'\w[\w -]*:\s',value):
+                        key,val=value.split(':',1);item={key:scalar(val)}
+                        if i<len(rows) and rows[i][0]>indent:
+                            more,i=block(i,rows[i][0]);item.update(more if isinstance(more,dict) else {})
+                    else:item=scalar(value)
+                    obj.append(item)
+                elif ':' in value:
+                    key,val=value.split(':',1)
+                    if not val.strip() and i<len(rows) and (rows[i][0]>indent or rows[i][0]==indent and rows[i][1].startswith('- ')):obj[key],i=block(i,rows[i][0])
+                    else:obj[key]=scalar(val)
+            return obj,i
+        if rows:yield block(0,rows[0][0])[0]
+    elif ext in ('.html','.htm'):
+        class Parser(HTMLParser):
+            def __init__(self):super().__init__();self.meta={};self.rows=[];self.row=None;self.cell=None
+            def handle_starttag(self,tag,attrs):
+                a=dict(attrs);name=a.get('name','').lower()
+                if tag=='meta' and name.startswith('citation_'):
+                    key={'publication_date':'year','date':'year','journal_title':'venue','author':'authors'}.get(name[9:],name[9:])
+                    if key=='authors':self.meta.setdefault(key,[]).append(a.get('content',''))
+                    else:self.meta[key]=a.get('content','')
+                if tag=='tr':self.row=[]
+                if tag in ('td','th') and self.row is not None:self.cell=[]
+            def handle_data(self,data):
+                if self.cell is not None:self.cell.append(data)
+            def handle_endtag(self,tag):
+                if tag in ('td','th') and self.cell is not None:self.row.append(' '.join(self.cell).strip());self.cell=None
+                if tag=='tr' and self.row:self.rows.append(self.row);self.row=None
+        p=Parser();p.feed(text)
+        if p.meta:yield p.meta
+        if p.rows:
+            for row in p.rows[1:]:yield dict(zip([x.lower().replace(' ','_') for x in p.rows[0]],row))
+    elif ext=='.nbib' or re.search(r'^PMID\s*-',text,re.M):
+        for chunk in re.split(r'\n\s*\n',text):
+            obj={};key=None
+            for line in chunk.splitlines():
+                m=re.match(r'([A-Z]{2,4})\s*-\s*(.*)',line)
+                if m:
+                    tag,val=m.groups();key={'PMID':'pmid','TI':'title','AB':'abstract','DP':'year','AID':'doi','FAU':'authors','AU':'authors'}.get(tag)
+                    if key=='authors':obj.setdefault(key,[]).append(val)
+                    elif key=='doi':
+                        if doi(val):obj[key]=doi(val)
+                    elif key:obj[key]=val
+                elif key in ('title','abstract') and line.startswith(' '):obj[key]+=' '+line.strip()
+            if obj:yield obj
+    elif re.search(r'^@\w+\s*[{(]',text,re.M):yield from bib_records(text)
+    elif re.search(r'^TY  -',text,re.M):
+        for chunk in text.split('ER  -'):
+            obj={}
+            for tag,val in re.findall(r'^([A-Z0-9]{2})  - (.*)',chunk,re.M):
+                key={'TI':'title','T1':'title','DO':'doi','PY':'year','ID':'id','AB':'abstract','AU':'authors'}.get(tag)
+                if key=='authors':obj.setdefault(key,[]).append(val)
+                elif key:obj[key]=val
+            if obj:yield obj
+    else:
+        lines=text.splitlines()
+        if lines and any(x in lines[0].lower() for x in ('title','doi','pmid')) and any(d in lines[0] for d in (',','\t')):
+            yield from csv.DictReader(lines,delimiter='\t' if '\t' in lines[0] else ',')
+        else:
+            for line in lines:
+                if DOI.search(line) or re.match(r'^\s*(?:\[\d+\]|\d+[.)])',line):yield {'unstructured':line}
+
 class Loader:
-    def __init__(self, root, deadline=None, work=None):
+    def __init__(self, root, deadline=None, work=None, output=None):
         self.root=Path(root); self.work=Path(work or root); self.discrepancies=[]; self.deadline=deadline or time.monotonic()+700
+        self.output=Path(output).resolve() if output is not None else None
         self.nodes={}; self.edges=[]; self.issues=[]; self.files=[]; self.imports=[]; self.alias={}; self.pending=[]; self.requests=[]; self.advisory_notes=[]; self.pdf_digest=[]
+        self.source_paths={};self.diagnostics={'empty_files':[],'unprocessed_keys':{},'unresolved_pdf_references':{}}
     def anchor(self,file,loc,excerpt=None):
         a={"file":file,"locator":loc}
         if excerpt: a["excerpt"]=excerpt[:400]
@@ -165,12 +253,13 @@ class Loader:
         if not allow_stub and not (m["doi"] or m["title"] or m["identifiers"]): return None
         n="raw:"+digest(a["file"]+"#"+a["locator"]+"|"+str(m))
         if n not in self.nodes:
-            m.update(id=n,sources=[a],namespace=a["file"],reference_mention=bool(m['reference_text'] or re.search(r'/(?:reference|references|referenceList|referenced_works|citations|citationList)/',a['locator'],re.I)),import_mention=bool(re.search(r'import|library|local_state',a['file'],re.I) and any(k in obj for k in ('import_status','imported','already_imported','local_status'))),pdf_file=one(get(obj,"pdf_file","pdf_path","file_path","filename")),label=one(get(obj,"domain","topic","domain_label","label"))); self.nodes[n]=m
+            m.update(id=n,sources=[a],namespace=a["file"],reference_mention=bool(m['reference_text'] or re.search(r'/(?:reference|references|referenceList|referenced_works|citations|citationList)/',a['locator'],re.I)),import_mention=any(k in obj for k in ('import_status','imported','already_imported','local_status','in_library','is_imported','library_status')),pdf_file=one(get(obj,"pdf_file","pdf_path","file_path","filename")),label=one(get(obj,"domain","topic","domain_label","label"))); self.nodes[n]=m
             for token in [m["raw_id"],m["doi"],*m["identifiers"].values()]:
                 if token: self.alias.setdefault(str(token).lower(),[]).append(n)
         return n
     def edge(self,s,t,a,relation="cites",context=None):
         if not s or not t or s==t:return
+        if any(self.nodes.get(k,{}).get('reference_text') for k in (s,t)):a={**a,'unstructured_reference':True}
         e={"source":s,"target":t,"relation":relation,"evidence":[a]}
         if context:e["context"]=context
         self.edges.append(e)
@@ -188,8 +277,10 @@ class Loader:
             return
         if not isinstance(d,dict):return
         a=self.anchor(file,p or "/")
-        if "status" in d and "import_status" not in d and re.search(r"import|library",file+"/"+p,re.I) and str(d["status"]).lower().replace(" ","_") in ("new","imported","already_imported","not_imported","existing","unknown","pending_import"):
-            d={**d,"import_status":d["status"]}
+        if "status" in d and "import_status" not in d:
+            status=str(d['status']).lower().replace(' ','_')
+            if status in ('imported','already_imported','not_imported','pending_import','explicit_not_imported') or re.search(r'import|library',file+'/'+p,re.I) and status in ('new','existing','unknown'):
+                d={**d,'import_status':d['status']}
         # explicit citation edge records; direction is never inferred from an unlabeled pair
         s=get(d,"citing","citing_id","citing_doi","citing_work","citing_paper","from","source","source_id","source_doi")
         t=get(d,"cited","cited_id","cited_doi","cited_work","cited_paper","to","target","target_id","target_doi")
@@ -291,13 +382,13 @@ class Loader:
                         self.edge(target,owner,ev,rel) if item_incoming else self.edge(owner,target,ev,rel)
                         if isinstance(x,dict):self.walk(x,file,ev["locator"])
                     continue
-            if k in ("local_import_state","import_state","library_status") and isinstance(v,dict) and v and all(isinstance(item,(str,bool)) for item in v.values()):
+            if k in ("local_import_state","import_state","library_status","library_state","incremental_import") and isinstance(v,dict) and v and all(isinstance(item,(str,bool)) for item in v.values()):
                 for ident,status in v.items():
                     ev=self.anchor(file,pointer(sub,ident))
                     record={"imported":status} if isinstance(status,bool) else {"import_status":status}
                     self.imports.append({"id":self.endpoint(ident,ev),"record":record,"source":ev})
                 continue
-            if k in ("already_imported","imported","imported_ids","already_imported_ids","not_imported","not_imported_ids","new_candidate_ids","newly_discovered") and isinstance(v,list):
+            if k in ("already_imported","imported","imported_ids","already_imported_ids","imported_papers","existing_library","not_imported","not_imported_ids","new_candidate_ids","newly_discovered") and isinstance(v,list):
                 for i,item in enumerate(v):
                     ev=self.anchor(file,pointer(sub,i))
                     record={"import_status":"not_imported" if k in ("not_imported","not_imported_ids","new_candidate_ids","newly_discovered") else "already_imported"}
@@ -332,35 +423,38 @@ class Loader:
         def pypdf():
             from pypdf import PdfReader
             return [p.extract_text() or "" for p in PdfReader(path).pages]
-        def quality(ps):return sum(len(p.strip())-15*(p.count('\ufffd')+p.count('\x00'))-5*len(re.findall(r'\(cid:\d+\)',p)) for p in ps)
+        def quality(ps):return sum(len(p.strip())-15*(p.count('\ufffd')+p.count('\x00'))-5*len(re.findall(r'\(cid:\d+\)',p))+100*len(re.findall(r'^\s*(?:References\b|Bibliography\b|\[\d+\]|\d+\.)',p,re.M|re.I)) for p in ps)
         choices=[]
         for technique,extract in (("pdftotext",poppler),("fitz",pymupdf),("pypdf",pypdf),("pdftotext-layout",lambda:poppler(True))):
             try:
                 ps=extract()
                 if ps:choices.append((quality(ps),technique,ps))
-                if quality(ps)>=80 and sum(p.count('\ufffd') for p in ps)<max(1,quality(ps)*.002) and technique in ('pdftotext','fitz'):break
+                if quality(ps)>=80 and sum(p.count('\ufffd') for p in ps)<max(1,quality(ps)*.002) and technique=='fitz':break
             except Exception:pass
         if choices:_,method,pages=max(choices,key=lambda x:x[0])
-        while pages and not pages[-1].strip() and method.startswith('pdftotext'):pages.pop()
-        if not pages or any(len(p.strip())<80 for p in pages):
+        if pages and not pages[-1].strip() and method.startswith('pdftotext'):pages.pop()
+        if (not pages or any(len(p.strip())<80 for p in pages)) and shutil.which('pdftoppm') and shutil.which('tesseract'):
             if not pages:
                 counts=re.findall(rb'/Count\s+(\d+)',path.read_bytes())
-                if counts:pages=['']*min(max(map(int,counts)),1000)
-            if shutil.which("pdftoppm") and shutil.which("tesseract"):
-                try:
-                    started=time.monotonic()
-                    with tempfile.TemporaryDirectory() as tmp:
-                        low=sorted([i for i,p in enumerate(pages) if len(p.strip())<80],key=lambda i:(i not in (0,len(pages)-1),-i))
-                        for i in low:
-                            remaining=20-(time.monotonic()-started)
-                            if remaining<1:break
-                            prefix=Path(tmp)/f'p{i}'
-                            subprocess.run(['pdftoppm','-png','-singlefile','-f',str(i+1),'-l',str(i+1),'-r','120',str(path),str(prefix)],capture_output=True,timeout=remaining,check=True)
-                            r=subprocess.run(['tesseract',str(prefix.with_suffix('.png')),'stdout'],capture_output=True,timeout=max(.1,20-(time.monotonic()-started)),check=True)
-                            ocr=r.stdout.decode('utf-8','replace')
-                            if len(ocr)>len(pages[i]):pages[i]=ocr;method=(method or 'pdf')+'+ocr'
-                except (OSError,subprocess.SubprocessError):pass
-            if not any(p.strip() for p in pages):pages=[];method="pdf-info"
+                pages=['']*min(max(map(int,counts),default=1),1000)
+            deadline=min(self.deadline,time.monotonic()+20)
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    low=sorted([i for i,p in enumerate(pages) if len(p.strip())<80],key=lambda i:(i not in (0,len(pages)-1),-i))
+                    for i in low:
+                        remaining=deadline-time.monotonic()
+                        if remaining<=0:break
+                        prefix=Path(tmp)/f'p{i}'
+                        subprocess.run(['pdftoppm','-png','-singlefile','-f',str(i+1),'-l',str(i+1),'-r','120',str(path),str(prefix)],capture_output=True,timeout=remaining,check=True)
+                        remaining=deadline-time.monotonic()
+                        if remaining<=0:break
+                        ocr=subprocess.run(['tesseract',str(prefix.with_suffix('.png')),'stdout'],capture_output=True,timeout=remaining,check=True).stdout.decode('utf-8','replace')
+                        if len(ocr.strip())>len(pages[i].strip()):
+                            pages[i]=ocr
+                            if '+ocr' not in method:method=(method or 'pdf')+'+ocr'
+            except (OSError,subprocess.SubprocessError):pass
+        if not any(p.strip() for p in pages):pages=[];method="pdf-info"
+        elif any(len(p.strip())<80 for p in pages):self.advisory_notes.append({'file':file,'issue':'Low-text PDF pages require manual inspection'})
         info={}
         if not pages:
             # Literal Info dictionary strings only; no claim of extracted body.
@@ -375,7 +469,7 @@ class Loader:
                     if entry["file"]==file:entry["page_count"]=max(map(int,counts))
         self.pdf_pages(file,pages,method,info)
         for item in self.files:
-            if item["file"]==file and pages and method!="ocr-first-two-pages":item["page_count"]=len(pages)
+            if item["file"]==file and pages:item["page_count"]=len(pages)
             if item["file"]==file and "page_count" in item:self.pdf_digest[-1]["page_count"]=item["page_count"]
 
     def pdf_pages(self,file,pages,method="text-fixture",info=None):
@@ -452,7 +546,7 @@ class Loader:
         heading=re.compile(r"^\s*(?:\d+\.?\s+)?(?:References(?: and Notes)?|Bibliography|Literature Cited|Works Cited)\b\s*[:.]?\s*(.*)$",re.I)
         stop=re.compile(r"^\s*(?:Appendix|Acknowledg(?:e)?ments|Author contributions|Supplementary information|Supporting information)\s*$",re.I)
         numbered=re.compile(r"^\s*(?:\[(\d+)\]|(\d+)[.)])\s*")
-        authorstart=re.compile(r"^\s*([A-Z][^\W\d_'-]*(?:[-'][^\W\d_]+)*)\s*(?:,|\s+(?:et al\.|[A-Z]\.?))")
+        authorstart=re.compile(r"^\s*([A-Z][^\W\d_'-]*(?:[-'][^\W\d_]+)*)\s*(?:,|\s*\((?:19|20)\d{2}|\s+(?:et al\.|[A-Z]\.?))")
         yearpat=re.compile(r"\b((?:19|20)\d{2})[a-z]?\b")
         ref_lines=[];body=[];in_refs=False
         for pi,page in enumerate(pages,1):
@@ -464,6 +558,14 @@ class Loader:
                     continue
                 if in_refs and stop.match(line):in_refs=False;continue
                 (ref_lines if in_refs else body).append((pi,li,line))
+        if not ref_lines and len(pages)>1:
+            tail=[x for x in body if x[0]>=max(2,len(pages)-2)]
+            starts=[i for i,x in enumerate(tail) if numbered.match(x[2]) or authorstart.match(x[2]) and yearpat.search(x[2])]
+            if len(starts)>=3:
+                numbers=[numbered.match(tail[i][2]) for i in starts]
+                sequential=all(numbers) and all(int(b.group(1) or b.group(2))==int(a.group(1) or a.group(2))+1 for a,b in zip(numbers,numbers[1:]))
+                structured=all(not n for n in numbers) and all(yearpat.search(tail[i][2]) for i in starts)
+                if sequential or structured:ref_lines=tail[starts[0]:];body=[x for x in body if x not in ref_lines]
         joined=" ".join(x[2].strip() for x in body if x[2].strip())
         intro=re.search(r"\b(?:Introduction|Methods|Results)\b",joined,re.I)
         body_excerpt=" ".join(joined[intro.start() if intro else 0:].split())[:1200]
@@ -492,10 +594,16 @@ class Loader:
                 for sentence in re.split(r"(?<!al\.)(?<!e\.g\.)(?<!i\.e\.)(?<=[.!?])\s+(?=[A-Z(])",text):
                     found=False
                     if label:
-                        for group in re.findall(r"\[([0-9,;\s\u2013-]+)\]",sentence):
+                        numeric=r'[0-9,;\s\u2013-]+'
+                        groups=re.findall(r'\[('+numeric+r')\]|\(('+numeric+r')\)(?!\s*(?:%|mm\b|nm\b|s\b|K\b))',sentence)
+                        groups=[a or b for a,b in groups]
+                        groups+=re.findall(r'(?<=[A-Za-z])([0-9]+(?:[,;]\s*[0-9]+)+)(?![\w%-]|\.\d|\s*(?:%|mm\b|nm\b|s\b|K\b))',sentence)
+                        groups+=[s.translate(str.maketrans('⁰¹²³⁴⁵⁶⁷⁸⁹','0123456789')) for s in re.findall(r'[⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:[,;]\s*[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*',sentence)]
+                        for group in groups:
                             for part in re.split(r"[,;]",group):
-                                nums=re.findall(r"\d+",part)
-                                if len(nums)==1 and int(nums[0])==label or len(nums)==2 and int(nums[0])<=label<=int(nums[1]):found=True
+                                nums=[int(n) for n in re.findall(r"\d+",part)]
+                                if not nums or not all(1<=n<=len(entries) for n in nums):continue
+                                if len(nums)==1 and nums[0]==label or len(nums)==2 and nums[0]<=label<=nums[1]:found=True
                     if surname and year and re.search(r"\b"+re.escape(surname)+r"\b[^();]{0,70}(?:\(\s*)?"+year+r"[a-z]?\b",sentence,re.I):found=True
                     if found:return self.anchor(file,f"page:{pi}",sentence.strip())
         unresolved=0
@@ -519,15 +627,28 @@ class Loader:
                     quote=context.get("excerpt","").lower()
                     context["cue"]=next((cue for cue,pat in (("method_or_dataset",r"\b(use|used|method|dataset|adopt)"),("extension_or_improvement",r"extend|improv|build on"),("critique_or_limitation",r"limit|critic|fail"),("comparison_or_background",r"compar|background|related")) if re.search(pat,quote)),"unclassified")
                 self.edge(owner,target,ev,context=context)
-            else:unresolved+=1
+            else:
+                unresolved+=1
+                samples=self.diagnostics['unresolved_pdf_references'].setdefault(file,[])
+                if len(samples)<5:samples.append(excerpt[:250])
         if unresolved:self.advisory_notes.append({"file":file,"issue":f"{unresolved} unresolved PDF reference entries"})
     def load(self,extra=()):
-        for path in sorted(set(self.root.rglob("*"))|set(extra),key=lambda p:(p.suffix.lower()==".pdf",str(p))):
+        roots=resource_roots(self.root)
+        paths=set(extra)|{p for root in roots if root.is_dir() for p in root.rglob('*') if not set(p.relative_to(root).parts)&{'work','output','scripts','.git','__pycache__'}}
+        for path in sorted(paths,key=lambda p:(p.suffix.lower()==".pdf",str(p))):
             if time.monotonic()>self.deadline:
                 self.issues.append({"issue":"scan time bound reached"});break
             if not path.is_file() or path.is_symlink() or any(parent.is_symlink() for parent in path.parents if parent!=self.root):continue
-            file=path.relative_to(self.root).as_posix() if path.is_relative_to(self.root) else path.as_posix()
+            if path.resolve().is_relative_to(self.work.resolve()) and self.work.resolve()!=self.root.resolve():continue
+            if self.output is not None and self.output!=self.root.resolve() and path.resolve().is_relative_to(self.output):continue
+            base=next((r for r in roots if path.resolve().is_relative_to(r)),self.root)
+            if set(path.resolve().relative_to(base.resolve()).parts)&{'work','output','scripts','.git','__pycache__'}:continue
+            file=path.resolve().relative_to(base.resolve()).as_posix()
+            if base.resolve()!=self.root.resolve():file=base.name+'/'+file
+            if file in self.source_paths and self.source_paths[file]!=str(path.resolve()):file=digest(str(base))+'/'+file
+            self.source_paths[file]=str(path.resolve())
             self.files.append({"file":file,"bytes":path.stat().st_size})
+            before=(len(self.nodes),len(self.edges)+len(self.pending),len(self.imports))
             try:
                 ext=path.suffix.lower()
                 if ext==".pdf":self.pdf(path,file)
@@ -535,9 +656,13 @@ class Loader:
                     data=json.loads(path.read_text(encoding="utf-8-sig"))
                     if path.name.lower()=="case.json":
                         # Case metadata is not a citation source; only explicit embedded materials.
-                        for k in ("reference_graph","citation_graph","adjacency","references_by_id","cited_by_map","graph","sources","records","papers","local_import_state","import_state"):
+                        for k in ("reference_graph","citation_graph","adjacency","references_by_id","cited_by_map","graph","sources","records","papers","local_import_state","import_state","works","documents","materials","artifacts","snapshots","library","library_state","imported_papers","existing_library","incremental_import"):
                             if k in data:self.walk({k:data[k]},file)
                     else:self.walk(data,file)
+                    if isinstance(data,dict) and path.name!='case.json':
+                        used={a['locator'].split('/')[1] for n in self.nodes.values() for a in n['sources'] if a['file']==file and a['locator'].startswith('/') and len(a['locator'].split('/'))>1}
+                        missing=[k for k,v in data.items() if isinstance(v,(list,dict)) and k not in used and k not in ('request','metadata','message','resultList')]
+                        if missing:self.diagnostics['unprocessed_keys'][file]=missing[:20]
                 elif ext in (".jsonl",".ndjson"):
                     for i,line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(),1):
                         if line.strip():self.walk(json.loads(line),file,f"line:{i}")
@@ -607,7 +732,7 @@ class Loader:
                         elif key in ("AU","A1"):obj.setdefault("authors",[]).append(value)
                         elif key in ("TI","T1","DO","PY","ID","AB"):obj[{"TI":"title","T1":"title","DO":"doi","PY":"year","ID":"id","AB":"abstract"}[key]]=value
                     if obj:self.node(obj,self.anchor(file,"ris:end"))
-                elif ext==".md":
+                elif ext==".md" and path.name!='task.md':
                     header=None
                     for i,line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(),1):
                         if not line.strip().startswith("|"):header=None;continue
@@ -615,9 +740,19 @@ class Loader:
                         if all(re.fullmatch(r"[: -]+",c) for c in cells):continue
                         if header is None:header=[c.lower().replace(" ","_") for c in cells]
                         else:self.walk(dict(zip(header,cells)),file,f"line:{i}")
+                elif ext in ('.yaml','.yml','.html','.htm','.nbib','.txt'):
+                    for i,obj in enumerate(parse_extra(path.read_text(encoding='utf-8-sig'),ext),1):
+                        if path.name=='resources.yaml':
+                            def bibliographic(value):
+                                if isinstance(value,list):return any(bibliographic(x) for x in value)
+                                if not isinstance(value,dict):return False
+                                return bool(set(value)&{'doi','DOI','pmid','pmcid','arxiv','import_status','imported','local_import_state','import_state','library_state','already_imported'} or 'title' in value and set(value)&{'authors','year','references'} or any(bibliographic(x) for x in value.values()))
+                            if not bibliographic(obj):continue
+                        self.walk(obj,file,f'record:{i}')
                 elif ext==".bib":
                     for obj in bib_records(path.read_text(encoding='utf-8-sig')):self.node(obj,self.anchor(file,'bib:'+obj['id']))
-            except Exception as e:self.issues.append({"file":file,"issue":"parse error: "+type(e).__name__+": "+str(e)[:160]})
+            except Exception as e:self.issues.append({"file":file,"issue":"parse error: "+type(e).__name__+": "+str(e).replace(str(path),file)[:160]})
+            if before==(len(self.nodes),len(self.edges)+len(self.pending),len(self.imports)) and path.name not in ('case.json','task.md','resources.yaml'):self.diagnostics['empty_files'].append(file)
         for s,t,a,r in self.pending:self.edge(self.endpoint(s,a),self.endpoint(t,a),a,r)
         return {"nodes":list(self.nodes.values()),"edges":self.edges,"files":self.files,"issues":self.issues,"warnings":self.issues,"advisory_notes":self.advisory_notes,"pdf_digest":self.pdf_digest,"imports":self.imports,"requests":self.requests}
 
@@ -781,7 +916,7 @@ def resolve(raw,c):
         n["aliases"]=sorted({v for r in members for v in [r["doi"],r["raw_id"],*r["identifiers"].values()] if v})
         n["warnings"]=sorted({notice(r) for r in members if notice(r)})
         n["conflicts"]=conflicts
-        n["versions"]=[{"raw_id":r["id"],"doi":r["doi"],"title":r["title"],"title_from_reference":r['title_from_reference'],"year":r["year"],"identifiers":r["identifiers"],"version":version(r),"sources":r["sources"]} for r in members]
+        n["versions"]=[{"raw_id":r["id"],"raw_alias":r['raw_id'],"doi":r["doi"],"title":r["title"],"title_from_reference":r['title_from_reference'],"year":r["year"],"identifiers":r["identifiers"],"version":version(r),"sources":r["sources"]} for r in members]
         n["merge_evidence"]=[e for e in evidence if set(e["members"])<=ids]
         canon[cid]=n
         for k in ids:mapping[k]=cid
@@ -812,6 +947,7 @@ def resolve(raw,c):
         if new:
             canon[new]['sources']+= [a for a in canon[cid]['sources'] if a not in canon[new]['sources']]
             canon[new]['aliases']=sorted(set(canon[new]['aliases']+canon[cid]['aliases']))
+            canon[new]['versions']+=canon[cid]['versions']
         for k,v in list(mapping.items()):
             if v==cid:mapping[k]=new
         del canon[cid]
@@ -829,7 +965,11 @@ def resolve(raw,c):
         r=e["relation"]
         if r!="cites":s,t=sorted((s,t))
         key=(s,t,r)
-        obj=edges.setdefault(key,{"source":s,"target":t,"relation":r,"evidence":[],"contexts":[]})
+        obj=edges.setdefault(key,{"source":s,"target":t,"relation":r,"evidence":[],"contexts":[],"raw_pairs":[],"raw_support":[]})
+        pair=[e['source'],e['target']]
+        if r!='cites' and mapping[e['source']]!=s:pair.reverse()
+        if pair not in obj['raw_pairs']:obj['raw_pairs'].append(pair)
+        obj['raw_support'].append({'pair':pair,'evidence':e['evidence'],'contexts':[e['context']] if e.get('context') else []})
         for a in e["evidence"]:
             if a not in obj["evidence"]:obj["evidence"].append(a)
         if e.get("context") and e["context"] not in obj["contexts"]:obj["contexts"].append(e["context"])
@@ -853,19 +993,23 @@ def import_status(items):
             elif v in ("new","newly_discovered","not_imported","pending_import","not_in_library","explicit_not_imported"):values.add("explicit_not_imported")
     return "conflicting_local_records" if len(values)>1 else next(iter(values),"unknown")
 
+def resource_roots(root):
+    return list(dict.fromkeys(p.resolve() for p in (root,Path.cwd()/'environment',Path('/app/environment'),Path('/environment'),Path('/organizer'))))
+
 def declared_resources(root, case, task):
     """Only existing, non-symlink paths under the input or organizer roots."""
-    roots=[root.resolve(),Path("/organizer").resolve(),Path("/environment").resolve()]
+    roots=resource_roots(root)
     text=json.dumps(case,ensure_ascii=False)+"\n"+task
     for environment in [r/'resources.yaml' for r in roots]:
         if environment.is_file() and not environment.is_symlink():text+="\n"+environment.read_text(encoding="utf-8",errors="replace")
     files=set()
-    for match in re.finditer(r'(?:/input/|/organizer/|/environment/|(?:\.\.?/)?)[^\s"<>|,;{}\[\]]+\.(?:pdf|json|jsonl|ndjson|csv|tsv|xml|bib|ris|md|txt)\b',text,re.I):
+    for match in re.finditer(r'(?:/input/|/organizer/|/environment/|(?:\.\.?/)?)[^\s"<>|,;{}\[\]]+\.(?:pdf|json|jsonl|ndjson|csv|tsv|xml|bib|ris|md|txt|ya?ml|html?|nbib)\b',text,re.I):
         candidate=Path(match.group())
-        if not candidate.is_absolute():candidate=root/candidate
-        resolved=candidate.resolve()
-        if any(resolved.is_relative_to(r) for r in roots) and candidate.is_file() and not any(p.is_symlink() for p in (candidate,*candidate.parents)):
-            files.add(resolved)
+        candidates=[candidate] if candidate.is_absolute() else [root/candidate,Path.cwd()/candidate,Path('/app')/candidate,*(r/candidate for r in roots)]
+        for path in candidates:
+            resolved=path.resolve()
+            if any(resolved.is_relative_to(r) for r in roots) and path.is_file() and not any(p.is_symlink() for p in (path,*path.parents)):
+                files.add(resolved);break
     return files
 
 def known_identifiers(nodes):
@@ -892,9 +1036,15 @@ def extract(case_path, task_path, root, work, output):
     task=task_path.read_text(encoding="utf-8-sig") if task_path.is_file() else ""
     schema=contract(case)
     config=read(Path(__file__).resolve().parent.parent/"config/defaults.json",{})
-    loader=Loader(root,work=work)
+    loader=Loader(root,work=work,output=output)
     raw=loader.load(declared_resources(root,case,task))
     graph=resolve(raw,config)
+    pdf_files={d['file'] for d in loader.pdf_digest}
+    for ref in graph['unresolved_references']:
+        if ref['file'] in pdf_files:
+            samples=loader.diagnostics['unresolved_pdf_references'].setdefault(ref['file'],[])
+            excerpt=(ref.get('raw_excerpt') or ref.get('excerpt') or '')[:250]
+            if excerpt and excerpt not in samples and len(samples)<5:samples.append(excerpt)
     nodes=graph["nodes"]
     state={k:{"status":"unknown","records":[]} for k in nodes}
     for record in graph["imports"]:
@@ -905,7 +1055,8 @@ def extract(case_path, task_path, root, work, output):
         item["owner"]=graph["mapping"].get(item["owner"])
     # Clusters reference their corresponding complete node; retain all merge and conflict evidence.
     clusters=[x for x in graph["identity_clusters"] if len(x["members"])>1 or x["conflicts"] or x["warnings"]]
-    facts={"case_id":case.get("case_id",case.get("id","unknown")),
+    write(work/'source_paths.json',loader.source_paths)
+    facts={"case_id":case.get("case_id",case.get("id","unknown")),"extraction_diagnostics":loader.diagnostics,
            "contract_summary":describe_contract(schema),"inventory":graph["files"],"nodes":nodes,
            "edges":[e for e in graph["edges"] if e["relation"]=="cites"],
            "ambiguous_edges":[e for e in graph["edges"] if e["relation"]!="cites"],

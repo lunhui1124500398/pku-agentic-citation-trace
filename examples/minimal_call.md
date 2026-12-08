@@ -6,10 +6,10 @@ Copy minimal_input_case.json to the isolated /input/case.json. It contains an il
 python -I -X utf8 /skills/weekly-skill/scripts/compile_workspace.py
 ```
 
-Inspect the valid initial draft; minimal_output_result.json illustrates the expected shape. Write /app/work/reviews.json:
+Read case.json, task.md and review_brief.md, then inspect the partial checkpoint; minimal_output_result.json illustrates the expected shape. Write /app/work/review.json:
 
 ```json
-{"reviews":{"C1":{"reason":"The graph establishes an illustrative direct reference; method details are unavailable."}},"uncertainty_notes":["Synthetic example; scientific content unavailable."]}
+{"verified_updates":{},"contract_overrides":{},"reviews":{"C1":{"reason":"The graph establishes an illustrative direct reference; method details are unavailable."}},"uncertainty_notes":["Synthetic example; scientific content unavailable."]}
 ```
 
 ```sh

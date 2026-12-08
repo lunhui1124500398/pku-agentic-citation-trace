@@ -1,10 +1,10 @@
 """Synthetic-only end-to-end regression, no official case data."""
-import json, os, subprocess, sys, tempfile
+import sys
 from pathlib import Path
 sys.dont_write_bytecode = True
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-import copy, time, hashlib
+import copy, time, hashlib, json, os, subprocess, tempfile
 from contract_tools import write, read, contract, validate_schema, synthesize_contract_draft
 from extract_fact_pack import Loader, extract, resolve, doi, parse_unstructured_ref, metadata, sequel_conflict
 from run_citation_engine import run, seed_ids, analyze, preferred_paths
@@ -214,8 +214,167 @@ def release_regression(root):
     assert rejected.returncode==1 and (out2/'result.json').read_bytes()==before
     assert not (work2/'applied_reviews.json').exists()
 
+def v5_regression(root):
+    from compile_workspace import compile_workspace
+    from importlib.util import find_spec
+    from unittest.mock import patch
+    from tracer_sdk import atomic_copy, WorkspaceSDK
+    from extract_fact_pack import declared_resources
+    inp=root/'v5-input';inp.mkdir();work=root/'v5-work';out=root/'v5-output';env=root/'environment';env.mkdir()
+    seed='10.99999/v5.seed';middle='10.99999/v5.middle';new='10.99999/v5.new';version_a='10.99999/v5.a';version_b='10.99999/v5.b'
+    write(inp/'works.json',{'works':[{'doi':seed,'title':'Ocean boundary lattice calibration','references':[{'doi':middle}]},{'doi':middle,'title':'Adaptive mesh spatial integration','id':'middle'}, {'doi':version_a,'title':'Numerical ocean grid method','year':2020},{'doi':version_b,'title':'Revised coastal integration framework','year':2021}]})
+    (inp/'task.md').write_text(f'Please trace citations starting from {seed}; compare 10.99999/other.\nOther reference: 10.99999/extra.','utf-8')
+    (env/'resources.yaml').write_text('resources:\n  - path: records.yaml\n','utf-8')
+    (env/'records.yaml').write_text('records:\n  - title: Spatial lattice sampling model\n    doi: 10.99999/v5.yaml\n','utf-8')
+    (env/'records.html').write_text('<meta name="citation_title" content="Stratified coastal grid sampling"><meta name="citation_doi" content="10.99999/v5.html">','utf-8')
+    (env/'records.nbib').write_text('PMID- 123456\nTI  - Spectral ocean calibration framework\nDP  - 2023\n','utf-8')
+    (env/'records.txt').write_text('title,doi\nOcean wave simulation model,10.99999/v5.txt\n','utf-8')
+    write(env/'state.json',{'records':[{'id':'middle','imported':True}]})
+    quotations=[f'Harbor mesh discretization scheme {new}',f'{middle} cites Harbor mesh discretization scheme {new}',f'{version_a} is the preprint version of {version_b}',f'{new} is already imported into the library',f'{version_a} / {version_b}', 'Numerical ocean grid method (2020) appeared in the conference as Revised coastal integration framework (2021)']
+    (env/'review_evidence.md').write_text('\n'.join(quotations),'utf-8')
+    extra='10.99999/v5.extra'
+    pdf_quote=f'Coastal grid error estimation framework {extra}'
+    pdf_pages=[f'Ocean boundary lattice calibration\nAda Stone\n2022\n{seed}\nAbstract: Spatial calibration.\nIntroduction\n{pdf_quote}\nMethods\n{extra} cites {middle}']
+    pdf_file=inp/'focal.pdf';synthetic_pdf(pdf_file,pdf_pages)
+    (env/'new_owner.md').write_text(f'Tidal boundary discretization model 10.99999/v5.owner\nThis model cites {middle}','utf-8')
+    case={'case_id':'v5-synthetic','output_contract':{'type':'object','properties':{'status':{'enum':['partial','success']}}}};c=inp/'case.json';write(c,case)
+    old=Path.cwd()
+    try:
+        os.chdir(root)
+        assert (env/'records.yaml').resolve() in declared_resources(inp,{},''),declared_resources(inp,{},'')
+        assert (env/'records.html').resolve() in declared_resources(inp,{},'Use environment/records.html')
+        with patch.object(Loader,'pdf',lambda loader,path,file:loader.pdf_pages(file,pdf_pages)):facts,evidence=compile_workspace(c,inp/'task.md',inp,work,out)
+    finally:os.chdir(old)
+    result=read(out/'result.json');assert result['status']=='partial' and len(result)>=28
+    assert result['selected_candidates'] and result['selected_candidates'][0]['decision']=='include'
+    assert read(work/'audit_report.json')['valid'],read(work/'audit_report.json')
+    assert len(evidence['seeds'])==1 and not evidence['unresolved_seeds']
+    assert seed_ids(facts,{}, {},f'Trace the citation lineage of {seed}.')==([f'doi:{seed}'],[])
+    assert seed_ids(facts,{}, {},'Please examine focal.pdf.\nOther reference: '+middle)==([f'doi:{seed}'],[])
+    assert seed_ids(facts,{'question':'Adaptive mesh spatial integration'}, {},'')==([f'doi:{middle}'],[])
+    assert seed_ids(facts,{}, {},f'Please examine {seed} and {middle}.')[1]
+    assert all(x in facts['known_ids'] for x in ('10.99999/v5.yaml','10.99999/v5.html','pmid:123456','10.99999/v5.txt'))
+    assert facts['local_import_state']['doi:'+middle]['status']=='already_imported'
+    assert (work/'review_brief.md').stat().st_size<=8192
+    brief=(work/'review_brief.md').read_text('utf-8')
+    assert all(s in brief for s in ('Empty files','Unmapped top-level keys','focal.pdf','pdf_texts/','S1 -> C','co=','coupling=','flags=','conflicts='))
+    if find_spec('fitz'):assert all((out/('citation_lineage.'+ext)).is_file() for ext in ('svg','png','pdf'))
+    strict={'type':'object','additionalProperties':False,'properties':{'status':{'type':'string'}}}
+    assert synthesize_contract_draft(case,strict,facts,evidence)=={'status':'partial'}
+    bounded=synthesize_contract_draft(case,{'type':'object','maxProperties':2},facts,evidence)
+    assert bounded=={'case_id':'v5-synthetic','status':'partial'}
+    projected=synthesize_contract_draft(case,{},facts,evidence,overrides={'custom.detail':{'from_result':'/seeds/0/id'}})
+    assert projected['custom']['detail']==evidence['seeds'][0]['id']
+    projected=synthesize_contract_draft(case,{},facts,evidence,overrides={'custom.detail':{'$from_result':'/seeds/0/id'}})
+    assert projected['custom']['detail']==evidence['seeds'][0]['id']
+    enum_schema={'type':'object','additionalProperties':False,'properties':{'candidates':{'type':'array','items':{'type':'object','additionalProperties':False,'properties':{'selection':{'enum':['selected','candidate']}}}}}}
+    assert synthesize_contract_draft(case,enum_schema,facts,evidence)['candidates'][0]['selection']=='selected'
+    assert synthesize_contract_draft(case,strict,{**facts,'edges':[]},evidence,finalized=True)['status']=='partial'
+    # The automatic draft budget and the official audit ceiling are independent.
+    for count,valid,warning in ((230,True,'automatic draft'),(260,True,'250 KB'),(500,False,None)):
+        large={'status':'partial','payload':['calibration '*83]*count}
+        size=len(json.dumps(large).encode('utf-8'))
+        # 500 blocks are over 500 KB after JSON framing.
+        if count==500:large['payload'].append('calibration '*83);size=len(json.dumps(large).encode('utf-8'))
+        report=audit(large,case,facts,evidence=evidence,size=size)
+        assert report['valid']==valid,(size,report)
+        if warning:assert any(warning in x['warning'] for x in report['warnings']),(size,report)
+        else:assert any('500 KB' in x['error'] for x in report['errors'])
+    # Simulate separate mount points: replacement is permitted only within a destination directory.
+    source=root/'copy-source';source.write_bytes(b'new contents')
+    dest=out/'copy-dest';dest.write_bytes(b'old contents')
+    replace=os.replace
+    def same_mount(src,dst):
+        if Path(src).parent!=Path(dst).parent:raise OSError(18,'Invalid cross-device link')
+        return replace(src,dst)
+    with patch('tracer_sdk.os.replace',side_effect=same_mount):atomic_copy(source,dest)
+    assert dest.read_bytes()==b'new contents' and source.read_bytes()==b'new contents'
+    def anchor(i):return {'file':'environment/review_evidence.md','locator':'line:'+str(i+1),'verbatim_quote':quotations[i]}
+    from verified_updates import apply_updates
+    for i in (4,5):
+        merged=apply_updates(facts,evidence,{'merge_works':[{'primary':version_b,'secondary':version_a,**anchor(i)}]},work,inp)
+        assert len(merged['nodes'])==len(facts['nodes'])-1 and version_a in merged['nodes']['doi:'+version_b]['aliases']
+    updates={'add_nodes':[{'doi':new,'title':'Harbor mesh discretization scheme',**anchor(0)}],
+             'add_verified_edges':[{'citing':middle,'cited':new,**anchor(1)}],
+             'merge_works':[{'primary':version_b,'secondary':version_a,**anchor(2)}],
+             'set_import_state':[{'work':new,'status':'already_imported',**anchor(3)}]}
+    review=work/'review.json';write(review,{'verified_updates':updates,'reviews':{'C1':{'reason':'Observed integration link'}}})
+    cmd=[sys.executable,'-I','-X','utf8',str(Path(__file__).with_name('tracer_sdk.py')),'apply','--case',str(c),'--work',str(work),'--output',str(out)]
+    proc=subprocess.run(cmd,capture_output=True,text=True,encoding='utf-8');assert proc.returncode==0,proc.stdout+proc.stderr
+    result=read(out/'result.json');assert result['status']=='success' and result['change_records'] and result['tracking_ablation']['verified_review_update_gain']['add_nodes']==1
+    assert any(p['target']=='doi:'+new and p['length']==2 for p in result['directed_paths'])
+    assert read(work/'audit_report.json')['valid']
+    updated=read(work/'facts.json');updated_evidence=read(work/'citation_evidence.json')
+    split=apply_updates(updated,updated_evidence,{'split_works':[{'work':version_b,'member_raw_id_or_doi':version_a}]},work,inp)
+    assert len(split['nodes'])==len(updated['nodes'])+1
+    # A newly added source owns its local file, and a verified direction replaces an ambiguous pair.
+    owner='10.99999/v5.owner'
+    owner_updates={'add_nodes':[{'doi':owner,'title':'Tidal boundary discretization model','file':'environment/new_owner.md','locator':'line:1','verbatim_quote':f'Tidal boundary discretization model {owner}'}],'add_verified_edges':[{'citing':owner,'cited':middle,'file':'environment/new_owner.md','locator':'line:2','verbatim_quote':f'This model cites {middle}'}]}
+    owner_graph=apply_updates(updated,updated_evidence,owner_updates,work,inp)
+    owner_graph['ambiguous_edges'].append({'source':'doi:'+middle,'target':'doi:'+owner,'relation':'undirected_or_ambiguous','evidence':[],'contexts':[]})
+    directed=apply_updates(owner_graph,updated_evidence,{'add_verified_edges':owner_updates['add_verified_edges']},work,inp)
+    assert not any({e['source'],e['target']}=={'doi:'+middle,'doi:'+owner} for e in directed['ambiguous_edges'])
+    before=[p.read_bytes() for p in (work/'facts.json',out/'result.json')]
+    for invalid in ({'add_verified_edges':[{'citing':seed,'cited':new,**anchor(1)}]}, {'add_nodes':[{'doi':'10.99999/fake','title':'Fabricated spatial calibration method',**anchor(0),'verbatim_quote':'Invented quotation that is absent'}]}):
+        write(review,{'verified_updates':invalid});proc=subprocess.run(cmd,capture_output=True,text=True,encoding='utf-8')
+        assert proc.returncode==1,proc.stdout+proc.stderr
+        assert before==[p.read_bytes() for p in (work/'facts.json',out/'result.json')]
+    write(review,{'graph_patches':{'set_seeds':[middle]},'contract_fields':{'status':'invalid'}})
+    proc=subprocess.run(cmd,capture_output=True,text=True,encoding='utf-8');assert proc.returncode==1
+    assert before==[p.read_bytes() for p in (work/'facts.json',out/'result.json')]
+    write(review,{'contract_overrides':{'bad':{'$from_result':'/seeds/999/id'}}})
+    proc=subprocess.run(cmd,capture_output=True,text=True,encoding='utf-8')
+    assert proc.returncode==1 and 'Traceback' not in proc.stderr
+    assert before==[p.read_bytes() for p in (work/'facts.json',out/'result.json')]
+    # Force a mid-commit failure and verify that every target is restored.
+    write(review,{'reviews':{'C1':{'reason':'A rollback fixture'}}})
+    previous={p:p.read_bytes() for folder in (work,out) for p in folder.iterdir() if p.is_file()}
+    copies=[]
+    def fail_second(src,dst):
+        copies.append(dst)
+        if len(copies)==2:raise OSError(18,'Simulated commit failure')
+        atomic_copy(src,dst)
+    with patch('tracer_sdk.atomic_copy',side_effect=fail_second):
+        try:WorkspaceSDK(work,out,c).apply(review)
+        except OSError:pass
+        else:raise AssertionError('Commit failure escaped rollback')
+    assert all(p.read_bytes()==data for p,data in previous.items())
+    # A real PDF quote, a new seed and its edge in one review transaction.
+    pdf_update={'add_nodes':[{'doi':extra,'title':'Coastal grid error estimation framework','file':'focal.pdf','locator':'page: 1','verbatim_quote':pdf_quote}],
+                'add_verified_edges':[{'citing':extra,'cited':middle,'file':'focal.pdf','locator':1,'verbatim_quote':f'{extra} cites {middle}'}],
+                'set_seeds':[{'doi':extra}]}
+    write(review,{'verified_updates':pdf_update})
+    proc=subprocess.run(cmd,capture_output=True,text=True,encoding='utf-8');assert proc.returncode==0,proc.stdout+proc.stderr
+    assert read(work/'facts.json')['detected_seeds']==['doi:'+extra]
+    assert read(out/'result.json')['seeds'][0]['id']=='doi:'+extra
+    assert read(work/'facts.json')['nodes']['doi:'+extra]['sources'][0]['locator']=='page:1'
+    audit_cmd=[sys.executable,'-I','-X','utf8',str(Path(__file__).with_name('audit_output.py')),'--case',str(c),'--work',str(work),'--output',str(out)]
+    subprocess.run(audit_cmd,check=True)
+    # OCR works with a bounded fallback even if no optional PDF library extracts body text.
+    ocr_file=inp/'ocr-fixture.pdf';synthetic_pdf(ocr_file,['Tiny','Tiny','Tiny'])
+    ocr_text=b'Coastal mesh calibration framework\nAda Stone\n2022\nAbstract: Numerical grid calibration in a synthetic ocean experiment.\nIntroduction\nSpatial methods and results.'
+    calls=[]
+    def fake_ocr(args,**kwargs):
+        calls.append((args,kwargs))
+        return subprocess.CompletedProcess(args,0,stdout=ocr_text if args[0]=='tesseract' else b'',stderr=b'')
+    with patch('extract_fact_pack.shutil.which',side_effect=lambda name:name if name in ('pdftoppm','tesseract') else None),patch('extract_fact_pack.subprocess.run',side_effect=fake_ocr):
+        loader=Loader(inp,work=work);loader.pdf(ocr_file,'ocr-fixture.pdf')
+    assert '+ocr' in loader.pdf_digest[0]['method'] and loader.pdf_digest[0]['page_count']==3
+    assert all(0<kwargs['timeout']<=20 for _,kwargs in calls)
+    assert [args[args.index('-f')+1] for args,_ in calls if args[0]=='pdftoppm']==['3','1','2']
+    # Numbered parenthetical and attached citations recover contexts, but measurements do not.
+    context_loader=Loader(inp,work=work)
+    context_body='Spatial ocean calibration framework\nAda Stone\n2022\nAbstract: Synthetic experiment.\nIntroduction\nWe use methods (1, 2). We extend model3,5. Values include covid-4, 4.14, (4) mm, value3,4 nm, and 2024.'
+    refs='References\n'+'\n'.join(f'[{i}] Vale, A. (2020). Synthetic lattice method {i}. 10.99999/context.{i}' for i in range(1,6))
+    context_loader.pdf_pages('contexts.pdf',[context_body,refs])
+    contexts={context_loader.nodes[e['target']]['doi']:e.get('context',{}).get('excerpt','') for e in context_loader.edges}
+    assert '(1, 2)' in contexts['10.99999/context.1'] and '(1, 2)' in contexts['10.99999/context.2']
+    assert 'model3,5' in contexts['10.99999/context.3'] and 'model3,5' in contexts['10.99999/context.5']
+    assert not contexts['10.99999/context.4']
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
+        v5_regression(Path(tmp))
         root=Path(tmp);inp=root/"input";work=root/"work";out=root/"output";inp.mkdir()
         v4_regression(root)
         release_regression(root)
@@ -312,6 +471,9 @@ def main():
         assert len(facts["pdf_digest"])==9
         assert facts["pdf_label_discrepancies"],facts["pdf_digest"]
         assert "Label vs PDF Discrepancies" in (work/"fact_pack.md").read_text(encoding="utf-8")
+        review_brief=(work/'review_brief.md').read_text(encoding='utf-8')
+        assert 'PDF ' in review_brief and 'metadata ' in review_brief
+        assert all(d['text_file'] in review_brief for d in facts['pdf_digest'])
         for digest in facts["pdf_digest"]:
             if digest["abstract"]:assert facts["nodes"][digest["owner"]]["abstract"]
         identities={alias:n["id"] for n in facts["nodes"].values() for alias in n["aliases"]}
@@ -337,7 +499,7 @@ def main():
         assert seed_ids(facts,{},{},"Seed: 10.99999/example.seed; compare 10.99999/example.notice")[0]==[identities["seed"]]
         assert (work/"facts.json").stat().st_size<150000
         assert (work/"citation_evidence.json").stat().st_size<150000
-        for filename in ("fact_pack.md","citation_brief.md"):assert (work/filename).stat().st_size<=8192
+        for filename in ("fact_pack.md","citation_brief.md","review_brief.md"):assert (work/filename).stat().st_size<=8192
         for filename in (work/"facts.json",work/"citation_evidence.json",out/"citation_edges.json"):
             content=filename.read_text(encoding="utf-8")
             assert "[page:" not in content and filler[:60]*3 not in content

@@ -9,33 +9,42 @@ import argparse, json, re, math, shutil, subprocess, html
 from extract_fact_pack import DOI, doi, tokens, jaccard, authors, fingerprint, bounded_markdown
 from contract_tools import read, write
 
+SEED_KEYS=("seed","seeds","seed_paper","seed_papers","seed_work","seed_works","seed_identity","seed_ids","seed_dois","seed_doi","target_paper","starting_paper","focal_paper","anchor_paper","query")
+GRAPH_FIELDS={"output_contract","sources","records","papers","reference_graph","citation_graph","works","documents","materials","artifacts","snapshots","library","library_state","imported_papers","existing_library","incremental_import","nodes","edges","graph","adjacency","references_by_id","cited_by_map"}
+
 def seed_ids(graph,case,config,task=""):
-    keys=("seed","seeds","seed_paper","seed_papers","seed_work","seed_identity","seed_ids","seed_dois","seed_doi","target_paper")
     def find(obj):
         if isinstance(obj,dict):
-            for key in keys:
+            for key in SEED_KEYS:
                 if obj.get(key):return obj[key]
             for key,val in obj.items():
-                if key not in ("output_contract","sources","records","papers","reference_graph"):
+                if key not in GRAPH_FIELDS:
                     found=find(val)
                     if found:return found
         elif isinstance(obj,list):
             values=[find(x) for x in obj];values=[v for v in values if v]
             if values:return [x for v in values for x in (v if isinstance(v,list) else [v])]
         return None
-    q=config.get("seeds") or config.get("seed_ids") or find(case)
+    q=find(config) or find(case)
+    sections=[]
     if not q and task:
-        import re
-        seed_lines=[line for line in task.splitlines() if re.search(r"^\s*(?:[-*#]+\s*)?(?:\b(?:seed(?: paper| DOI| title|s)?|target paper|starting paper|anchor paper)\b|\u79cd\u5b50|\u76ee\u6807\u8bba\u6587)(?:\s*[:=]|\s+)",line,re.I)]
-        mentioned=set()
+        seed_lines=[]
+        for line in re.split(r'\n|(?<=[.!?])\s+',task):
+            if re.match(r'^\s*[-*#>\s]*(?:other reference|exclude|compare|其他参考|排除|对比)',line,re.I):continue
+            trigger_text=DOI.sub(lambda m:' '*len(m.group()),line)
+            match=re.search(r'\b(?:seeds?|target paper|starting paper|starting from|trace from|anchor paper|focal paper|trace (?:the )?(?:citation|reference|lineage|forward|backward)|citation (?:trace|tracing|lineage|network) (?:of|for)|around (?:paper|work|article))\b|种子|目标论文|起点|出发|围绕|针对|以.{0,40}为(?:起点|中心|核心)|追踪',trigger_text,re.I)
+            if match:seed_lines.append(line[match.start():])
+        mentioned=set();sections=[]
         for line in seed_lines:
-            section=re.split(r";|\b(?:compare|related|other reference|candidate|exclude)\b",line,maxsplit=1,flags=re.I)[0]
+            section=re.split(r";|\b(?:compare|other reference|exclude)\b|对比|其他参考",line,maxsplit=1,flags=re.I)[0]
+            sections.append(section)
             hits=[doi(m.group()) for m in DOI.finditer(section)]
+            hits+= [m.group(1).lower()+':'+re.sub(r'v\d+$','',m.group(2).lower()) for m in re.finditer(r'\b(PMID|PMCID|arXiv)\s*:?\s*(PMC\d+|\d+(?:\.\d+(?:v\d+)?)?)',section,re.I)]
             if re.search(r"\bseeds\b|seed papers",line,re.I):mentioned.update(hits)
             elif hits:mentioned.add(hits[0])
         q=sorted(mentioned)
         if not q:
-            flat=" "+fingerprint(" ".join(seed_lines))+" "
+            flat=" "+fingerprint(" ".join(sections))+" "
             q=sorted({title for n in graph["nodes"].values() for title in [n.get("title"),*[v["title"] for v in n["versions"]]] if title and len(fingerprint(title).split())>=4 and " "+fingerprint(title)+" " in flat})
     if not isinstance(q,list):q=[q] if q else []
     seeds=[]; unresolved=[]
@@ -44,7 +53,9 @@ def seed_ids(graph,case,config,task=""):
             if not isinstance(o,dict):return [str(o).strip().lower()], []
             ids=[];titles=[]
             for k,x in o.items():
-                if k.lower() in ("doi","id","paperid","canonical_work_id","pmid","pmcid","arxiv","openalex","work_id") and isinstance(x,(str,int)):ids.append(str(x).strip().lower())
+                if k.lower() in ("doi","id","paperid","canonical_work_id","pmid","pmcid","arxiv","openalex","work_id") and isinstance(x,(str,int)):
+                    value=str(x).strip().lower()
+                    ids.append(k.lower()+':'+value if k.lower() in ('pmid','pmcid','arxiv','openalex') else value)
                 elif k=="title" and isinstance(x,str):titles.append(x)
                 elif isinstance(x,dict):
                     sub,ts=fields(x);ids+=sub;titles+=ts
@@ -52,7 +63,7 @@ def seed_ids(graph,case,config,task=""):
         vals,titles=fields(v)
         hits=[]
         for k,n in graph["nodes"].items():
-            keys=[k,n.get("doi") or "",*n["aliases"]]
+            keys=[k,n.get("doi") or "",*n["aliases"],*(a+':'+b for a,b in n['identifiers'].items())]
             if any((doi(x) and doi(x) in n["aliases"]) or x in [s.lower() for s in keys] for x in vals):hits.append(k)
         # A stable ID takes precedence over a homonymous title; only fall back
         # to title when no explicit identifier resolved.
@@ -63,15 +74,17 @@ def seed_ids(graph,case,config,task=""):
             if hits[0] not in seeds:seeds.append(hits[0])
         else:unresolved.append({"requested":v,"matches":hits,"reason":"ambiguous" if hits else "not found"})
     if not q:
-        scope=json.dumps({k:v for k,v in case.items() if k not in ('output_contract','reference_graph','citation_graph','records','sources','papers')},ensure_ascii=False)+' '+task
-        focal=[d for d in graph.get('pdf_digest',[]) if Path(d['file']).name in scope and d.get('owner')]
-        if len(focal)==1:seeds=[focal[0]['owner']];unresolved.append({'requested':focal[0]['file'],'matches':seeds,'reason':'single focal PDF hypothesis; verify'})
-        elif len(focal)>1:unresolved.append({'requested':'local PDFs','matches':[d['owner'] for d in focal],'reason':'ambiguous focal PDF'})
-        else:
-            ds={doi(x.group()) for x in DOI.finditer(scope)}
-            if len(ds)==1 and re.search(r'query|focal|target',scope,re.I):
-                found=[k for k,n in graph['nodes'].items() if next(iter(ds)) in n['aliases']]
-                if len(found)==1:seeds=found;unresolved.append({'requested':next(iter(ds)),'matches':found,'reason':'focal DOI hypothesis; verify'})
+        lines=[line for line in task.splitlines() if not re.match(r'^\s*[-*#>\s]*(?:other reference|exclude|compare|其他参考|排除|对比)',line,re.I)]
+        lines=[re.split(r';|\b(?:compare|other reference|exclude)\b|对比|其他参考|排除',line,maxsplit=1,flags=re.I)[0] for line in lines]
+        scope=json.dumps({k:v for k,v in case.items() if k not in GRAPH_FIELDS and not re.match(r'other.reference|exclude|compare',k,re.I)},ensure_ascii=False)+' '+' '.join(lines)
+        focal={d['owner'] for d in graph.get('pdf_digest',[]) if d.get('owner') and Path(d['file']).name.casefold() in scope.casefold()}
+        dois={doi(m.group()) for m in DOI.finditer(scope)}
+        flat=' '+fingerprint(scope)+' '
+        for k,n in graph['nodes'].items():
+            titles=[n.get('title'),*[v['title'] for v in n['versions']]]
+            if dois.intersection([n.get('doi'),*n['aliases']]) or any(t and len(fingerprint(t).split())>=4 and ' '+fingerprint(t)+' ' in flat for t in titles):focal.add(k)
+        if len(focal)==1:seeds=sorted(focal)
+        elif len(focal)>1:unresolved.append({'requested':'focal work','matches':sorted(focal),'reason':'ambiguous focal work'})
     return seeds,unresolved
 
 def analyze(graph,seeds,c):
@@ -180,6 +193,16 @@ def render_lineage(graph,evidence,work,output,explicit_svg=False):
     svg.append('</svg>'); source=work/'citation_lineage.svg';source.write_text('\n'.join(svg),encoding='utf-8',newline='\n')
     preview=False
     try:
+        import fitz
+        with fitz.open(stream=source.read_bytes(),filetype='svg') as doc:
+            doc[0].get_pixmap(dpi=150).save(str(output/'citation_lineage.png'))
+            (output/'citation_lineage.pdf').write_bytes(doc.convert_to_pdf())
+        preview=True
+    except Exception:pass
+    if preview:
+        shutil.copyfile(source,output/'citation_lineage.svg')
+        return
+    try:
         import cairosvg
         cairosvg.svg2png(url=str(source),write_to=str(output/'citation_lineage.png'));preview=True
         cairosvg.svg2pdf(url=str(source),write_to=str(output/'citation_lineage.pdf'))
@@ -208,19 +231,23 @@ def preferred_paths(evidence):
         paths.setdefault(path["target"],path)
     return paths
 
-def run(work, output, config_path=None, case=None, input_root=None):
+def run(work, output, config_path=None, case=None, input_root=None, publish=True):
     graph=read(work/"facts.json")
     if graph is None:raise ValueError("Missing facts.json; run extraction first")
     if case is None:case=read(work/'case_contract.json') or read('/input/case.json')
     config=read(Path(__file__).resolve().parent.parent/"config/defaults.json",{})
     config.update({k:case[k] for k in ('max_hops','focus_terms') if case and k in case})
-    config.update(read(config_path or work/"trace_config.json",{}) or {})
-    if config.get("seeds") or config.get("seed_ids"):
+    overrides=read(config_path or work/"trace_config.json",{}) or {}
+    config.update(overrides)
+    if config_path is not None:write(work/'trace_config.json',overrides)
+    if any(config.get(k) for k in SEED_KEYS):
         seeds,unresolved=seed_ids(graph,{},config)
     else:
         seeds,unresolved=graph["detected_seeds"],graph["unresolved_seeds"]
     evidence=analyze(graph,seeds,config)
     evidence["unresolved_seeds"]=unresolved
+    from ablation_metrics import compute_tracking_ablation
+    evidence['tracking_ablation']=compute_tracking_ablation(graph,evidence)
     write(work/"citation_evidence.json",evidence)
     write(output/"citation_edges.json",graph["edges"])
     paths=preferred_paths(evidence)
@@ -260,7 +287,43 @@ def run(work, output, config_path=None, case=None, input_root=None):
         text=row.encode("utf-8")
         clipped.append(row if len(text)<=room else text[:max(0,room-4)].decode("utf-8","ignore")+" ...")
     bounded_markdown(work/"citation_brief.md",header+clipped+tail)
-    if case is not None:
+    def clip(row,limit):
+        data=row.encode('utf-8')
+        return row if len(data)<=limit else data[:max(0,limit-3)].decode('utf-8','ignore')+'...'
+    def byte_count(items):return sum(len(row.encode('utf-8'))+1 for row in items)
+    diagnostics=graph.get('extraction_diagnostics',{})
+    empty=diagnostics.get('empty_files',[])
+    unmapped=diagnostics.get('unprocessed_keys',{})
+    review_lines=['# Review brief','Read case.json, task.md and targeted PDF pages.','## Review template','```json','{"verified_updates":{},"reviews":{},"contract_overrides":{},"uncertainty_notes":[]}', '```','## Contract',clip(graph['contract_summary'],900),'## Extraction coverage']
+    review_lines.append(clip(f"- Empty files ({len(empty)}): "+(', '.join(empty) or 'none'),300))
+    review_lines.append(clip(f"- Unmapped top-level keys ({len(unmapped)} files): "+('; '.join(f"{file}: {', '.join(keys)}" for file,keys in unmapped.items()) or 'none'),350))
+    samples=[(file,line) for file,lines in diagnostics.get('unresolved_pdf_references',{}).items() for line in lines][:3]
+    review_lines.extend(clip(f"- Unresolved PDF reference: {file} | {line}",220) for file,line in samples)
+    review_lines.extend([clip(f"Unresolved seeds: {unresolved}",200),f"Label discrepancies: {len(graph['pdf_label_discrepancies'])}; ambiguous version pairs: {len(graph.get('ambiguous_identity_pairs',[]))}. See facts.json for complete diagnostics."])
+    review_lines.extend(clip(f"- {d['file']} vs {d['metadata_file']} ({', '.join(d['fields'])}): PDF {d.get('pdf_title')} | {d.get('pdf_year')} | {d.get('pdf_doi')}; metadata {d.get('metadata_title')} | {d.get('metadata_year')} | {d.get('metadata_doi')}",400) for d in graph['pdf_label_discrepancies'][:3])
+    review_lines.extend(f"- Ambiguous versions: {p['left']} / {p['right']}" for p in graph.get('ambiguous_identity_pairs',[])[:3])
+    seed_rows=[f"- {s['short_id']} {s['title']} | {s['id']}" for s in evidence['seeds']]
+    pdf_rows=[]
+    for d in graph['pdf_digest']:
+        pdf_rows.append(f"- {names.get(d['owner'],'?')} {d['file']} | {d['text_file']} | {d['page_count']} pages | {d['year']} | {d['doi']} | {graph['local_import_state'].get(d['owner'],{}).get('status')} | {d['title'][:85]} | {(d['abstract'] or d['body_preview'])[:100]}")
+    candidate_rows=[]
+    for c in core:
+        path=paths.get(c['id'],{});hops=path.get('hops',[])
+        route=names.get(path.get('seed'),'')+''.join((' -> ' if h['traversal']=='forward_edge' else ' <- ')+names.get(h['to'],h['to']) for h in hops)
+        quote=next((a['excerpt'] for h in hops for a in h['contexts'] if a.get('excerpt')),'')
+        links=[p['text_file'] for p in graph['pdf_digest'] if p['owner']==c['id']]
+        node=graph['nodes'][c['id']]
+        candidate_rows.append(f"- {c['short_id']} {(c['title'] or c['id'])[:75]} | {route or c['direction']} | co={max((s['co_citation_count'] for s in c['signals']),default=0)} coupling={max((s['coupling_count'] for s in c['signals']),default=0)} | {c['import_status']} | flags={c['warnings']} conflicts={list(node['conflicts'])} | {' '.join(links)} | {quote[:120]}")
+    review_lines+=['## Seeds']+seed_rows+['## ALL local PDFs']
+    budget=8050-byte_count(review_lines)-len('## Ranked candidates\n')-max(0,len(candidate_rows))*35
+    # Preserve all PDF rows before assigning the remaining space to candidates.
+    if byte_count(pdf_rows)>budget:
+        pdf_rows=[clip(row,max(4,budget//max(1,len(pdf_rows))-1)) for row in pdf_rows]
+    review_lines+=pdf_rows+['## Ranked candidates']
+    share=max(4,(8050-byte_count(review_lines))//max(1,len(candidate_rows))-1)
+    review_lines.extend(clip(row,share) for row in candidate_rows)
+    bounded_markdown(work/'review_brief.md',review_lines)
+    if case is not None and publish:
         from contract_tools import publish_draft
         publish_draft(case,graph,evidence,work,output,input_root=input_root)
     if config.get('render_lineage') or case and ('diagram' in str(case).lower() or 'lineage.svg' in str(case).lower()):render_lineage(graph,evidence,work,output,'lineage.svg' in str(case).lower())

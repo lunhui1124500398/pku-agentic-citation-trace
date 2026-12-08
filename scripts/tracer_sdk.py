@@ -4,8 +4,20 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-import argparse, json, copy
+import argparse, json, copy, tempfile, shutil, os
 from contract_tools import read, write, contract, synthesize_contract_draft, publish_if_valid, report_markdown
+
+def atomic_write_bytes(dst,data):
+    dst.parent.mkdir(parents=True,exist_ok=True)
+    fd,tmp=tempfile.mkstemp(dir=dst.parent)
+    try:
+        with os.fdopen(fd,'wb') as stream:stream.write(data)
+        os.replace(tmp,dst)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+def atomic_copy(src,dst):
+    atomic_write_bytes(dst,src.read_bytes())
 
 class WorkspaceSDK:
     def __init__(self,work='/app/work',output='/app/output',case='/input/case.json'):
@@ -39,6 +51,9 @@ class WorkspaceSDK:
     def import_state(self,ref):return copy.deepcopy(self.facts['local_import_state'][self._id(ref)])
     def discrepancies(self):return copy.deepcopy(self.facts['pdf_label_discrepancies'])
     def save_result(self,result_dict,report_md=None):
+        lifecycle=synthesize_contract_draft(self.case,contract(self.case),self.facts,self.evidence,finalized=True,change_records=[{'operation':'finalize'}])
+        if 'status' in result_dict and result_dict['status'] in ('partial','incomplete','partial_success','success','complete','completed','ok','done') and 'status' in lifecycle:
+            result_dict={**result_dict,'status':lifecycle['status']}
         report=publish_if_valid(result_dict,self.case,self.facts,self.evidence,self.work_dir,self.output,report_md,input_root=self.input_root)
         print(json.dumps(report,ensure_ascii=False))
         if not report['valid']:raise SystemExit(1)
@@ -46,24 +61,61 @@ class WorkspaceSDK:
         if marker.exists():marker.unlink()
         return report
     def apply(self,review_file):
-        update=read(review_file)
+        update=read(review_file) if review_file is not None else {}
         if not isinstance(update,dict):raise ValueError('Reviews must be a JSON object')
         saved=read(self.work_dir/'applied_reviews.json',{})
+        from verified_updates import apply_updates
+        from run_citation_engine import run, SEED_KEYS
+        facts=apply_updates(self.facts,self.evidence,update.get('verified_updates',update.get('graph_patches',{})),self.work_dir,self.input_root)
         reviews=saved.get('reviews',{})
-        for k,v in {**update.get('decisions',{}),**update.get('reviews',{})}.items():
-            ref=self._id(k);reviews[ref]={**reviews.get(ref,{}),**(v if isinstance(v,dict) else {'decision':v})}
-        overrides={**saved.get('contract_overrides',{}),**update.get('contract_overrides',{})}
+        changes=[]
+        def review_map(value):
+            if isinstance(value,list):return {x.get('id',x.get('work_id',x.get('short_id',x.get('doi')))):{k:v for k,v in x.items() if k not in ('id','work_id','short_id','doi')} for x in value}
+            return value
+        for k,v in {**review_map(update.get('decisions',{})),**review_map(update.get('reviews',{}))}.items():
+            try:ref=self._id(k)
+            except KeyError:ref=k
+            matches=[cid for cid,n in facts['nodes'].items() if str(ref).lower() in {str(x).lower() for x in [cid,n['doi'],*n['aliases']]}]
+            if len(matches)!=1:raise ValueError(f'Unknown or ambiguous reviewed work: {k}')
+            ref=matches[0];reviews[ref]={**reviews.get(ref,{}),**(v if isinstance(v,dict) else {'decision':v})}
+            changes.append({'operation':'review','work_id':ref})
+        overrides={**saved.get('contract_overrides',{}),**update.get('contract_fields',{}),**update.get('contract_overrides',{})}
         notes=list(dict.fromkeys(saved.get('uncertainty_notes',[])+update.get('uncertainty_notes',[])))
         report_notes=update.get('report_notes',saved.get('report_notes',''))
-        result=synthesize_contract_draft(self.case,contract(self.case),self.facts,self.evidence,reviews,overrides)
-        for key in ('uncertainty','limitations','omissions','uncertainty_notes'):
-            if isinstance(result.get(key),list):result[key]+= [n for n in notes if n not in result[key]]
-        self.save_result(result,report_markdown(self.facts,self.evidence,reviews,report_notes+'\n'+'\n'.join(notes)))
-        write(self.work_dir/'applied_reviews.json',{'reviews':reviews,'contract_overrides':overrides,'uncertainty_notes':notes,'report_notes':report_notes})
+        changes=[{'operation':'extract'},{'operation':'trace'}]+facts.get('update_history',[])+saved.get('changes',[])+changes+[{'operation':'finalize'}]
+        with tempfile.TemporaryDirectory(dir=self.work_dir) as tmp:
+            stage=Path(tmp);out=stage/'output';out.mkdir()
+            for name in ('source_paths.json','trace_config.json'):
+                if (self.work_dir/name).exists():shutil.copyfile(self.work_dir/name,stage/name)
+            if 'set_seeds' in update.get('verified_updates',update.get('graph_patches',{})):
+                config={k:v for k,v in read(stage/'trace_config.json',{}).items() if k not in SEED_KEYS};config['seeds']=facts['detected_seeds'];write(stage/'trace_config.json',config)
+            if (self.work_dir/'pdf_texts').exists():shutil.copytree(self.work_dir/'pdf_texts',stage/'pdf_texts')
+            write(stage/'facts.json',facts)
+            evidence=run(stage,out,case=self.case,input_root=self.input_root,publish=False)
+            result=synthesize_contract_draft(self.case,contract(self.case),facts,evidence,reviews,overrides,finalized=True,change_records=changes)
+            for key in ('uncertainty','limitations','omissions','uncertainty_notes'):
+                if isinstance(result.get(key),list):result[key]+= [n for n in notes if n not in result[key]]
+            report=publish_if_valid(result,self.case,facts,evidence,stage,out,report_markdown(facts,evidence,reviews,report_notes+'\n'+'\n'.join(notes)),input_root=self.input_root)
+            print(json.dumps(report,ensure_ascii=False))
+            if not report['valid']:raise SystemExit(1)
+            write(stage/'applied_reviews.json',{'reviews':reviews,'contract_overrides':overrides,'uncertainty_notes':notes,'report_notes':report_notes,'changes':[x for x in changes if x['operation']=='review']})
+            targets=[(p,self.output/p.name) for p in out.iterdir()]+[(stage/n,self.work_dir/n) for n in ('facts.json','citation_evidence.json','audit_report.json','citation_brief.md','review_brief.md','citation_lineage.svg','applied_reviews.json','trace_config.json') if (stage/n).exists()]
+            previous={dst:dst.read_bytes() if dst.exists() else None for _,dst in targets}
+            try:
+                for src,dst in targets:atomic_copy(src,dst)
+            except OSError:
+                for dst,data in previous.items():
+                    if data is None:dst.unlink(missing_ok=True)
+                    else:atomic_write_bytes(dst,data)
+                raise
+        (self.work_dir/'initial_draft.json').unlink(missing_ok=True)
         return result
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('command',choices=['apply']);p.add_argument('--reviews',type=Path)
+    p=argparse.ArgumentParser();p.add_argument('command',choices=['apply','finalize']);p.add_argument('--reviews',type=Path)
     for k,v in [('work','/app/work'),('output','/app/output'),('case','/input/case.json')]:p.add_argument('--'+k,default=v)
-    a=p.parse_args();WorkspaceSDK(a.work,a.output,a.case).apply(a.reviews or Path(a.work)/'reviews.json')
+    a=p.parse_args();review=a.reviews or next((Path(a.work)/n for n in ('review.json','reviews.json','agent_review.json') if (Path(a.work)/n).is_file()),None)
+    if review is None and a.command=='apply':p.exit(1,'Missing review.json\n')
+    try:WorkspaceSDK(a.work,a.output,a.case).apply(review)
+    except (ValueError,KeyError,IndexError,TypeError,OSError) as exc:p.exit(1,str(exc)+'\n')
 if __name__=='__main__':main()

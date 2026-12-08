@@ -1,10 +1,10 @@
 # Offline public development benchmark
 
-Run `python -I -X utf8 outputs/scripts/run_dev_benchmark.py` from the repository root. The script reads the two immutable public snapshots, uses the AlphaFold2 seed 10.1038/s41586-021-03819-2, and derives reference labels from explicit Crossref DOI references and three independently declared preprint/publication pairs. Seed-directed references are represented as incoming wrappers for direction regression without adding citations.
+Run `python -I -X utf8 scripts/run_dev_benchmark.py` from the repository root. The script reads the two immutable public snapshots, uses the AlphaFold2 seed 10.1038/s41586-021-03819-2, and derives reference labels from explicit Crossref DOI references and three independently declared preprint/publication pairs. Seed-directed references are represented as incoming wrappers for direction regression without adding citations.
 
-The single-hop baseline uses direct backward references with exact normalized-title deduplication. V4 uses all retained evidence, directional and mixed traversal, and version resolution.
+The single-hop baseline uses direct backward references with exact normalized-title deduplication. Skill v5 uses all retained evidence, directional and mixed traversal, and version resolution.
 
-| Metric | Baseline | V4 |
+| Metric | Baseline | Skill v5 |
 |---|---:|---:|
 | Backward recall | 1.00 | 1.00 |
 | Forward recall | 0.00 | 1.00 |

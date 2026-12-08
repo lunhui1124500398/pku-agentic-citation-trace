@@ -40,7 +40,7 @@ def contract(case):
                     found = True
                     break
             if not found: break
-        if isinstance(c,dict) and any(k in c for k in ("properties","type","$ref","allOf","anyOf","oneOf")):
+        if isinstance(c,dict) and any(k in c for k in ("properties","type","$ref","allOf","anyOf","oneOf","additionalProperties","maxProperties","minProperties","required")):
             return c
         fields = c.get("required_fields", c.get("fields", c.get("required", c))) if isinstance(c,dict) else c
     else:
@@ -233,16 +233,17 @@ def describe_contract(schema):
     walk(schema)
     return "\n".join(lines)
 
-def synthesize_contract_draft(case,schema,facts,evidence,reviews=None,overrides=None):
+def synthesize_contract_draft(case,schema,facts,evidence,reviews=None,overrides=None,finalized=False,change_records=None):
     """Project observed domain objects into the supplied schema; never invent identities."""
     nodes=facts['nodes']; reviews=reviews or {}; overrides=overrides or {}
     def enrich(row):
         n=nodes[row['id']]; state=facts['local_import_state'][row['id']]
         review=next((reviews[k] for k in [row.get('short_id'),row['id'],n['doi'],*n['aliases']] if k in reviews),{})
         reason='; '.join(row.get('roles',[])) or 'Observed seed work'
+        selection='include' if not n.get('warnings') and (row.get('hop') is not None or any(s.get('co_citation_count') or s.get('coupling_count') for s in row.get('signals',[]))) else 'uncertain'
         result={**n,**row,'work_id':row['id'],'import_status':state['status'],'import_state':state,
                 'reason':reason,'summary':(n.get('abstract') or reason)[:750], 'scientific_role':reason,
-                'selection':'candidate','decision':'candidate','evidence':n['sources'],**review}
+                'selection':selection,'decision':selection,'evidence':n['sources'],**review}
         if 'decision' in review and 'selection' not in review:result['selection']=review['decision']
         if 'selection' in review and 'decision' not in review:result['decision']=review['selection']
         return result
@@ -259,7 +260,9 @@ def synthesize_contract_draft(case,schema,facts,evidence,reviews=None,overrides=
     domain={}
     def aliases(value,*keys):
         for key in keys:domain[norm(key)]=value
-    aliases(facts['case_id'],'case_id'); aliases('partial' if not seeds or evidence.get('unresolved_seeds') else 'success','status')
+    status='success' if finalized and seeds and facts['edges'] and not evidence.get('unresolved_seeds') else 'partial'
+    if status=='partial':uncertainty.append('Checkpoint pending review.' if not finalized else 'Completion requires resolved seeds and directed citation evidence.')
+    aliases(facts['case_id'],'case_id'); aliases(status,'status')
     aliases(seeds,'seeds','seed_papers','seed_works','seed'); aliases(candidates,'candidates','selected_papers','papers','results','ranked_candidates','related_works','works')
     aliases(edges,'edges','citation_edges','edge','citations'); aliases(paths,'paths','lineage','genealogy','method_genealogy','lineage_summary','citation_paths')
     aliases(evidence['traces'],'traces','iterations','trace_iterations','hop_layers'); aliases(facts['identity_clusters'],'identity_clusters','dedup','version_merges','clusters')
@@ -270,6 +273,28 @@ def synthesize_contract_draft(case,schema,facts,evidence,reviews=None,overrides=
     aliases(' '.join(uncertainty),'summary','scope','description','report','conclusion'); aliases(evidence['directed_paths'] if 'directed_paths' in evidence else paths,'directed_paths')
     for direction in ('backward','forward','parallel','mixed'):
         aliases([x for x in candidates if x.get('direction')==direction or direction=='parallel' and any('parallel' in role.lower() for role in x['roles']) or x.get('direction')=='both' and direction in ('backward','forward')],direction,direction+'_papers',direction+'_candidates',direction+'_results')
+    selected=[x for x in candidates if x['decision'] in ('include','selected','accept','accepted','retain','included')]
+    excluded=[x for x in candidates if x['decision'] in ('exclude','excluded','reject','rejected')]
+    changes=change_records if change_records is not None else [{'operation':'extract'},{'operation':'trace'}]+facts.get('update_history',[])
+    compact_nodes=[{k:n[k] for k in ('id','title','doi','year','authors','identifiers','aliases')} for n in nodes.values()]
+    full_payload=dict(case_id=facts['case_id'],status=status,seeds=seeds,candidates=candidates,
+        selected_candidates=selected,excluded_candidates=excluded,screening=[{'id':x['id'],'decision':x['decision']} for x in candidates],
+        nodes=compact_nodes,edges=edges,paths=paths,directed_paths=evidence.get('directed_paths',paths),traces=evidence['traces'],
+        backward_trace=[x for x in evidence['traces'] if x['direction']=='backward'],forward_trace=[x for x in evidence['traces'] if x['direction']=='forward'],
+        related_candidates=[{'id':x['id'],'title':x['title'],'roles':x['roles']} for x in candidates if not x['direct_citation']],roles=evidence['roles'],network_summary=evidence['network_summary'],
+        identity_clusters=facts['identity_clusters'],ambiguous_identity_pairs=facts.get('ambiguous_identity_pairs',[]),unresolved_references=facts.get('unresolved_references',[]),
+        local_import_state=states,pdf_label_discrepancies=facts['pdf_label_discrepancies'],tracking_ablation=evidence.get('tracking_ablation',{}),
+        scope={'mode':'offline','focus_terms':case.get('focus_terms',[]),'max_hops':case.get('max_hops',3)},search_log=facts['observed_requests'],quality_checks={'warnings':facts['warnings'],'unresolved_seed_count':len(evidence.get('unresolved_seeds',[]))},
+        sources=source_list,uncertainty=uncertainty,change_records=changes)
+    for key,value in full_payload.items():aliases(value,key)
+    aliases(candidates,'candidate_papers','recommended_papers','final_candidates','filtered_results','screened_results')
+    aliases(selected,'included_papers','core_papers'); aliases(seeds,'seed_records'); aliases([x['id'] for x in seeds],'seed_ids')
+    aliases(edges,'edge_table','citation_graph'); aliases(paths,'path_explanations','trace_paths')
+    aliases(facts['identity_clusters'],'deduplication','deduplication_records'); aliases(evidence['roles'],'network_roles')
+    aliases(source_list,'source_evidence'); aliases(facts['observed_requests'],'query_log','search_queries'); aliases(evidence['traces'],'search_iterations','iteration_log'); aliases(full_payload['screening'],'screening_log')
+    aliases(full_payload['scope'],'search_strategy','query_strategy','search_scope'); aliases(states,'import_state','incremental_import')
+    for key,st in [('already_imported','already_imported'),('new_candidates','explicit_not_imported'),('import_unknown','unknown')]:aliases([x for x in states if x['status']==st],key)
+    aliases(full_payload['quality_checks'],'quality_assessment'); aliases(changes,'changes'); aliases(full_payload['tracking_ablation'],'ablation','tracking_gain')
     missing=object()
     findings=list(uncertainty)
     for row in candidates+seeds:
@@ -300,7 +325,7 @@ def synthesize_contract_draft(case,schema,facts,evidence,reviews=None,overrides=
         if 'const' in s:return s['const']
         if v is missing:v=domain.get(norm(key),missing)
         if 'enum' in s:
-            options=s['enum']; equivalents={'success':['complete','completed','ok','done','partial'],'explicit_not_imported':['not_imported','new','pending_import'],'already_imported':['existing','imported'],'candidate':['include','selected','accept','accepted','retain','review'],'mixed':['any','parallel'],'forward_edge':['backward','cites','outgoing'],'reverse_edge':['forward','cited_by','incoming']}
+            options=s['enum']; equivalents={'success':['complete','completed','ok','done','partial'],'partial':['incomplete','partial_success'],'explicit_not_imported':['not_imported','new','pending_import'],'already_imported':['existing','imported'],'candidate':['include','selected','accept','accepted','retain','review'],'include':['selected','candidate','accept','accepted','retain','included'],'uncertain':['review','candidate','pending','ambiguous'],'mixed':['any','parallel'],'forward_edge':['backward','cites','outgoing'],'reverse_edge':['forward','cited_by','incoming']}
             for x in [v,*equivalents.get(str(v),[]),'unknown','unresolved','partial','uncertain','not_applicable']:
                 if x in options:return x
             return options[0] if options else None
@@ -368,16 +393,49 @@ def synthesize_contract_draft(case,schema,facts,evidence,reviews=None,overrides=
         if t=='null':return None
         return None if v is missing else v
     root={k:domain[norm(k)] for k in schema_properties(schema,schema) if norm(k) in domain}
-    if not schema.get('properties') and not any(k in schema for k in ('$ref','allOf','anyOf','oneOf')):
-        root={'case_id':facts['case_id'],'status':domain['status'],'seeds':seeds,'candidates':candidates,'edges':edges,'paths':paths,'uncertainty':uncertainty}
     result=project(schema,root)
+    def root_permissive(s,depth=0):
+        s=expanded_schema(s,schema)
+        return depth<20 and s.get('additionalProperties') is not False and all(root_permissive(x,depth+1) for key in ('allOf','anyOf','oneOf') for x in s.get(key,[]) if isinstance(x,dict))
+    if isinstance(result,dict) and root_permissive(schema):
+        # Avoid duplicating full metadata on candidates, selected works, and paths.
+        def concise(row):
+            return {k:v for k,v in row.items() if k not in ('field_sources','merge_evidence','conflicts','versions','evidence','summary','reference_text','import_state')}
+        for key in ('seeds','candidates','selected_candidates','excluded_candidates'):
+            if key in ('selected_candidates','excluded_candidates'):full_payload[key]=[{'id':r['id'],'title':r['title'],'decision':r['decision'],'reason':r['reason']} for r in full_payload[key]]
+            else:full_payload[key]=[concise(r) for r in full_payload[key]]
+        full_payload['edges']=[{k:v for k,v in e.items() if k not in ('raw_pairs','raw_support','citing','cited','citing_id','cited_id')} for e in edges]
+        for key in ('paths','directed_paths'):
+            full_payload[key]=[{**p,'hops':[{**h,'evidence':h['evidence'][:1],'contexts':h['contexts'][:1]} for h in p['hops']]} for p in full_payload[key]]
+        full_payload['sources']=[{'file':a['file'],'locator':a['locator']} for a in source_list]
+        full_payload['identity_clusters']=[{**c,'members':[{**v,'sources':v['sources'][:1]} for v in c['members']]} for c in facts['identity_clusters']]
+        # Reserve all lightweight lifecycle and diagnostic fields before larger arrays.
+        order=['status','case_id']+sorted((k for k in full_payload if k not in ('status','case_id')),key=lambda k:len(json.dumps(full_payload[k],ensure_ascii=False,separators=(',',':')).encode('utf-8')))
+        for key in order:
+            value=full_payload[key]
+            if key in result:continue
+            trial={**result,key:value}
+            errors=validate_schema(trial,schema)
+            if any(e['error']!='minProperties' for e in errors):continue
+            if len(json.dumps(trial,ensure_ascii=False,separators=(',',':')).encode('utf-8'))>=219900:
+                if key in ('seeds','candidates'):
+                    trial[key]=[{k:r[k] for k in ('id','short_id','title','doi','year','authors','rank','roles','hop','import_status','decision','reason') if k in r} for r in value]
+                elif key in ('paths','directed_paths'):
+                    trial[key]=[{**p,'hops':[{k:v for k,v in h.items() if k not in ('evidence','contexts')} for h in p['hops']]} for p in value]
+                elif key=='edges':trial[key]=[{k:e[k] for k in ('source','target','relation')} for e in value]
+            if len(json.dumps(trial,ensure_ascii=False,separators=(',',':')).encode('utf-8'))<219900 and not any(e['error']!='minProperties' for e in validate_schema(trial,schema)):result=trial
+    def parts(key):return [p.replace('~1','/').replace('~0','~') for p in key[1:].split('/')] if key.startswith('/') else re.findall(r'[^.\[\]$]+',key)
     for key,value in overrides.items():
+        if isinstance(value,dict) and set(value) in ({'from_result'},{'$from_result'}):
+            value_ref=result
+            for p in parts(next(iter(value.values()))):value_ref=value_ref[int(p)] if isinstance(value_ref,list) else value_ref[p]
+            value=value_ref
         if key in result or not key.startswith(('/','$')) and '.' not in key:result[key]=value;continue
-        parts=[p.replace('~1','/').replace('~0','~') for p in key[1:].split('/')] if key.startswith('/') else re.findall(r'[^.\[\]$]+',key)
+        keys=parts(key)
         obj=result
-        for p in parts[:-1]:obj=obj[int(p)] if isinstance(obj,list) else obj[p]
-        if isinstance(obj,list):obj[int(parts[-1])]=value
-        else:obj[parts[-1]]=value
+        for p in keys[:-1]:obj=obj[int(p)] if isinstance(obj,list) else obj.setdefault(p,{})
+        if isinstance(obj,list):obj[int(keys[-1])]=value
+        else:obj[keys[-1]]=value
     return result
 
 def report_markdown(facts,evidence,reviews=None,notes=''):
@@ -395,6 +453,7 @@ def report_markdown(facts,evidence,reviews=None,notes=''):
     for a in facts.get('ambiguous_identity_pairs',[]):lines.append(f"- Unresolved: {a['left']} vs {a['right']}; signals: {a['signals']}.")
     lines.append('## PDF label discrepancies')
     for x in facts['pdf_label_discrepancies']:lines.append(f"- {x['file']} vs {x['metadata_file']}: {x['fields']}; actual title: {x['pdf_title']}; label: {x['metadata_title']}")
+    lines+=['## Tracking gain & ablation summary']+[f'- {k}: {v}' for k,v in evidence.get('tracking_ablation',{}).items()]
     lines+=['## Local imports','Only explicit organizer states establish import status.','## Limits','Offline snapshot boundaries; missing records are unknown.',notes]
     return '\n'.join(lines)+'\n'
 

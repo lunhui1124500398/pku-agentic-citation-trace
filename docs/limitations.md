@@ -10,7 +10,9 @@ Three-state resolution merges global identifiers and compatible versions, separa
 
 ## PDF and diagram fallbacks
 
-PDF extraction depends on reader availability, fonts, layout and scanning. OCR is time-bounded and Info fallback supplies metadata. Column order, bibliography boundaries and citation context may be incomplete. PDF text is capped at 250,000 characters. Read actual pages alongside JSON previews. Rendering depends on optional packages. An unrendered SVG stays in work unless requested, and PDF export may be unavailable.
+PDF extraction depends on reader availability, fonts, layout and scanning. Optional OCR is time-bounded. Remaining low-text pages require manual review and Info fallback supplies metadata. Column order, bibliography boundaries and citation context may be incomplete. PDF text is capped at 250,000 characters. Read actual pages alongside JSON previews. Rendering depends on optional packages. An unrendered SVG stays in work unless requested, and PDF export may be unavailable.
+
+YAML extraction handles simple mappings, lists and scalar values. HTML extraction uses citation metadata and tables. Inspect empty-file and unmapped-key diagnostics in review_brief.md. Verified quote matches establish textual support for entities and relations; scientific interpretation remains a review decision. Version splits require attributable member-level edges and import records.
 
 ## Contracts and audit
 
